@@ -37,7 +37,7 @@ internal object HostPlaybackEnd {
             }
         }
         val nativePeek = peekContract.getDeclaredMethod("onPeekNext", Continuation::class.java)
-        val peek = HostCatalog.callersOf(nativePeek).single { it.name.startsWith("${engine.type.name}\$") }
+        val peek = HostCatalog.callersOf(nativePeek).single { it.packageName == player.packageName }
             .getDeclaredMethod("invokeSuspend", Any::class.java)
         val label = HostCatalog.code(peek).filterIsInstance<FieldInstruction>().first {
             it.opcode() == Opcode.GETFIELD && it.owner().asInternalName() == peek.declaringClass.name.replace('.', '/') &&

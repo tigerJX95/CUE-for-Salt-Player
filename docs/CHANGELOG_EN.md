@@ -2,6 +2,15 @@
 
 [中文](CHANGELOG.md) | [English](CHANGELOG_EN.md)
 
+## v0.9.0 — 2026-11-28
+
+- **One CUE sheet across disc folders.** Place a CUE sheet in the album folder and reference audio in CD1, CD2, or other disc folders. Refresh CUE updates the tracks for discs that share the sheet.
+- **Track management.** Manage tracks updates when the album’s CUE sheets are refreshed and retains search, filters, and selections that still exist. Each disc uses its matching sheet when audio tags lack an album or artist.
+- **Playback bar refresh.** Refreshing CUE during playback updates track details without briefly showing the full-length file title.
+- **Full-length artist credits.** When the track artist is missing, the plugin checks the album artist, the CUE album credit, and the library entry for the same audio file. It can also read a credit from names in the form `Artist.-.[Album]` when tags are unavailable. Playing a full-length entry from Songs gives the playback bar the credit already available in the list, avoiding a brief “Unknown Artist” label.
+- **Previous and Next.** Skip tracks removed from the library and continue to playable tracks on adjacent discs.
+- **Source link.** The mod manager can open the plugin’s GitHub repository.
+
 ## v0.8.0 — 2026-11-25
 
 - **Play or select a CUE track.** After adding CUE audio to a library that already has regular songs, click or double-click the body of a CUE row to play it. Use the checkbox or Ctrl+A for multiple selection.

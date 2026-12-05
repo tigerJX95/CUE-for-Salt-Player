@@ -197,7 +197,7 @@ internal class NativeCueShuffle(
         val byPath = library.mapNotNull { item -> LibraryProbe.pathOf(item)?.let { it to item } }.toMap()
         val paths = snapshot.sources.mapNotNull { it.audio }.distinct()
         if (forceRefresh) parsed.invalidateFolders(paths.mapNotNullTo(mutableSetOf()) { it.parent })
-        val cues = CueDiscovery.findAll(paths, parsed, active)
+        val cues = CueDiscovery.findAll(paths, parsed, active = active)
         val entries = mutableListOf<CueShuffleEntry>()
         val timelines = mutableMapOf<Path, AlbumCue>()
         for (source in snapshot.sources) {

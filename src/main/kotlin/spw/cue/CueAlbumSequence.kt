@@ -6,7 +6,6 @@ import java.util.concurrent.atomic.AtomicReference
 
 internal class CueAlbumSequence(
     private val discs: List<Disc?>,
-    private val playAfter: ((from: Disc, to: Disc, position: Long) -> Unit)? = null,
     private val active: () -> Boolean
 ) {
     data class Disc(
@@ -64,10 +63,10 @@ internal class CueAlbumSequence(
         }
 
         fun hasNativeSuccessor(mode: String?): Boolean =
-            nativeEndPosition(mode)?.let { destination(it, 1) != null } == true
+            nativeEndPosition(mode)?.let { destination(it, 1, loop = mode == "Circle") != null } == true
 
         fun advanceAtNativeEnd(mode: String?): CueTrack? =
-            nativeEndPosition(mode)?.let { move(it, 1, natural = true) }
+            nativeEndPosition(mode)?.let { move(it, 1, loop = mode == "Circle") }
 
         private fun nativeEndPosition(mode: String?): Position? {
             if (mode != "Circle" && mode != "CircleEnd") return null
@@ -82,7 +81,7 @@ internal class CueAlbumSequence(
             if (sample.position <= 0L || sample.position < selected.disc.cue.durationMs - 2_000L) return
             EventQueue.invokeLater {
                 if (current.get() !== selected) return@invokeLater
-                runCatching { if (isCurrent(selected)) move(selected, 1, natural = true) }
+                runCatching { if (isCurrent(selected)) move(selected, 1) }
             }
         }
 
@@ -92,21 +91,25 @@ internal class CueAlbumSequence(
             return selected.matches(LibraryProbe.pathOf(item))
         }
 
-        private fun destination(from: Position, step: Int): CueTrack? {
-            val disc = from.sequence.discs.getOrNull(from.index + step) ?: return null
+        private data class Destination(val index: Int, val track: CueTrack)
+
+        private fun destination(from: Position, step: Int, loop: Boolean = false): Destination? {
+            val discs = from.sequence.discs
+            val adjacent = from.index + step
+            val index = if (loop && adjacent == discs.size) 0 else adjacent
+            val disc = discs.getOrNull(index) ?: return null
             val visible = CueRemoval.visibleAlbum(disc.cue).tracks
             val ordered = if (step > 0) visible else visible.asReversed()
-            return ordered.firstOrNull { CuePlaybackWindow.from(it, disc.cue.durationMs) != null }
+            val track = ordered.firstOrNull { CuePlaybackWindow.from(it, disc.cue.durationMs) != null } ?: return null
+            return Destination(index, track)
         }
 
-        private fun move(from: Position, step: Int, natural: Boolean = false): CueTrack? {
-            val track = destination(from, step) ?: return null
-            val target = Position(from.sequence, from.index + step)
+        private fun move(from: Position, step: Int, loop: Boolean = false): CueTrack? {
+            val (index, track) = destination(from, step, loop) ?: return null
+            val target = Position(from.sequence, index)
             if (!current.compareAndSet(from, target)) return null
             try {
-                val playAfter = from.sequence.playAfter
-                if (natural && playAfter != null) playAfter(from.disc, target.disc, track.startMs)
-                else target.disc.play(track.startMs, true)
+                target.disc.play(track.startMs, true)
             } catch (error: Exception) {
                 current.compareAndSet(target, null)
                 throw error

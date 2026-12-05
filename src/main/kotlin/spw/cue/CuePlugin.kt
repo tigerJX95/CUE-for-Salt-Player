@@ -24,6 +24,8 @@ import java.awt.event.KeyEvent
 import java.util.function.Consumer
 import javax.swing.SwingUtilities
 
+private const val SUPPORTED_SPW_VERSION = "1.20.0"
+
 class CuePlugin(context: PluginContext) : SpwPlugin(context) {
     @OptIn(UnstableSpwWorkshopApi::class)
     private class Session {
@@ -69,6 +71,10 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
     @Synchronized
     override fun start() {
         if (activeSession != null) return
+        if (pluginContext.spwVersion != SUPPORTED_SPW_VERSION) {
+            WorkshopApi.ui.toast("此版本需要椒盐播放器 $SUPPORTED_SPW_VERSION", WorkshopApi.Ui.ToastType.Warning)
+            return
+        }
         val session = Session()
         activeSession = session
         val manager = WorkshopApi.manager
@@ -454,9 +460,8 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
     private fun registerSongs(session: Session) {
         if (activeSession !== session || songPageHook != null) return
         val unavailable = nativeUnavailableReason()
-        if (unavailable != null || pluginContext.spwVersion != "1.19.3" || !nativeIndexReady) {
-            songDiagnostics.registration = unavailable ?: if (pluginContext.spwVersion != "1.19.3")
-                "需要受支持的 1.19.3 宿主" else "正在准备宿主索引"
+        if (unavailable != null || !nativeIndexReady) {
+            songDiagnostics.registration = unavailable ?: "正在准备宿主索引"
             return
         }
         val diagnostics = SongPageDiagnostics()
@@ -549,6 +554,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
             restoreHiddenSongs = { restoreSongs(session, it) },
             refreshAlbum = { refreshAlbum(session, it) },
             currentTrack = { miniPlayerCue?.currentTrack() },
+            showCueSongs = { showCueSongs.value },
             canReadLibrary = ::canReadLibrary,
             refreshVisibility = { songVisibility?.refresh() },
             active = { activeSession === session }
@@ -582,6 +588,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
     override fun stop() {
         val session = activeSession ?: return
         activeSession = null
+        PlaybackProbe.clearPlaying()
         nativeIndexReady = false
         session.scope.cancel()
         stopPopupFallback()

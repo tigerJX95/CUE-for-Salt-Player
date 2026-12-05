@@ -15,6 +15,11 @@ class CueQueueContinuationTest {
     private fun segment(track: CueTrack, source: Int) = CueShuffleEntry(source, track.audio, "source$source", track, 20_000)
     private val entries = listOf(segment(first, 0), segment(last, 0), CueShuffleEntry(1, regularAudio, "next", null, 50_000))
 
+    private fun candidates(scope: CuePlaybackScope): List<CueShuffleEntry> =
+        scope.sources.mapIndexed { index, source ->
+            CueShuffleEntry(index, source.audio, source.id, first.takeIf { it.audio == source.audio }, 20_000)
+        }
+
     @Test fun sourceAfterLastCueIsTheNextOrdinarySongNotTheFirstCue() {
         assertEquals(entries[2], nextCueQueueSource(entries, 0, 1, "CircleEnd", emptySet()))
         assertEquals(entries[2], nextCueQueueSource(entries, 0, 1, "Circle", emptySet()))
@@ -77,20 +82,24 @@ class CueQueueContinuationTest {
         assertEquals(CuePlaybackScope(listOf(original), 0), cuePlaybackScope(listOf(regular), listOf(regular), original))
     }
 
-    @Test fun albumDiscMovesAfterTheCurrentItemWithoutDroppingTheRestOfTheQueue() {
+    @Test fun startingFromAnotherPageReplacesTheQueueEvenWhenBothPagesContainTheTarget() {
         val second = CuePlaybackSource("CD2", Path.of("CD2.wav"), Any())
-        val before = CuePlaybackSource("earlier", Path.of("earlier.wav"), Any())
-        val after = CuePlaybackSource("later", Path.of("later.wav"), Any())
-        val ordered = listOf(before, dragged, second, regular, after)
-        assertEquals(CuePlaybackScope(ordered, 2),
-            followAlbumDisc(listOf(before, dragged, regular, second, after), original.id, cueAudio, second))
-        assertEquals(CuePlaybackScope(ordered, 2),
-            followAlbumDisc(listOf(before, dragged, regular, after), original.id, cueAudio, second))
-        assertEquals(CuePlaybackScope(ordered, 2),
-            followAlbumDisc(ordered, original.id, cueAudio, second))
-        val duplicate = listOf(before, original, second, dragged, regular, after)
-        assertEquals(CuePlaybackScope(listOf(before, original, dragged, second, regular, after), 3),
-            followAlbumDisc(duplicate, original.id, cueAudio, second, currentIndex = 3))
-        assertNull(followAlbumDisc(listOf(regular), original.id, cueAudio, second))
+        val album = listOf(original, second)
+        val songs = listOf(dragged, regular, second)
+        val albumQueue = cuePlaybackScope(songs, album, second, replaceQueue = true)
+        assertEquals(CuePlaybackScope(album, 1), albumQueue)
+        val albumCandidates = candidates(albumQueue)
+        assertNull(nextCueQueueSource(albumCandidates, albumQueue.index, 1, "CircleEnd", emptySet()))
+        assertEquals(original.audio, nextCueQueueSource(albumCandidates, albumQueue.index, 1, "Circle", emptySet())?.audio)
+        assertEquals(original.audio, chooseCueShuffleEntry(albumCandidates, second.audio, null, emptySet())?.audio)
+
+        val songsQueue = cuePlaybackScope(albumQueue.sources, songs, second, replaceQueue = true)
+        assertEquals(CuePlaybackScope(songs, 2), songsQueue)
+        val songsCandidates = candidates(songsQueue)
+        assertEquals(regular.audio, nextCueQueueSource(songsCandidates, 0, 1, "CircleEnd", emptySet())?.audio)
+        assertEquals(regular.audio, chooseCueShuffleEntry(songsCandidates, second.audio, null, setOf(SongVisibility.key(first)))?.audio)
+
+        val singleAlbum = cuePlaybackScope(songs, listOf(original), original, replaceQueue = true)
+        assertEquals(CuePlaybackScope(listOf(original), 0), singleAlbum)
     }
 }

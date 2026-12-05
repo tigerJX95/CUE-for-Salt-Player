@@ -85,8 +85,15 @@ internal class MiniPlayerLabelAnchor {
 
     private class HostTextNode {
         val layout = HostCatalog.type("androidx.compose.ui.node.LayoutNode")
-        private val nodes = layout.getMethod("getNodes\$ui")
-        private val visit = nodes.returnType.getMethod("headToTail\$ui", Function1::class.java)
+        // Compose changes the module suffix on internal JVM methods between builds.
+        private val nodes = layout.methods.single { method ->
+            method.name.substringBefore('$') == "getNodes" && method.parameterCount == 0 &&
+                method.returnType.name == "androidx.compose.ui.node.NodeChain"
+        }
+        private val visit = nodes.returnType.methods.single { method ->
+            method.name.substringBefore('$') == "headToTail" && method.returnType == Void.TYPE &&
+                method.parameterTypes.contentEquals(arrayOf(Function1::class.java))
+        }
         private val textNode = HostCatalog.type("androidx.compose.foundation.text.modifiers.TextStringSimpleNode")
         private val text = textNode.getDeclaredField("text").also {
             check(it.type == String::class.java && it.trySetAccessible())

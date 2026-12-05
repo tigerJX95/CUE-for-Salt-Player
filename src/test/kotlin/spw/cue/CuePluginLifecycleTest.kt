@@ -66,13 +66,43 @@ class CuePluginLifecycleTest {
         assertEquals(1, host.second.removed)
     }
 
-    private fun plugin(host: Host): CuePlugin {
-        WorkshopApi.instance = host
-        // The fallback can stay closed in a headless test.
-        return CuePlugin(PluginContext("spw.cue.support", "0.3.0-test5", "test.spmod", "1.19.3", Channel.Steam))
+    @Test fun olderHostsDoNotRegisterIncompatibleUi() {
+        val host = Host(keyGranted = true)
+        val plugin = plugin(host, version = "1.19.3")
+        SwingUtilities.invokeAndWait {
+            plugin.start()
+            plugin.stop()
+        }
+        assertEquals(0, host.keys)
+        assertEquals(1, host.toasts)
     }
 
-    private class Host(private val keyGranted: Boolean, private val denyRegistration: Boolean = false) : WorkshopApi {
+    @Test fun initialPlaybackQueryDoesNotOverrideANewerCallback() {
+        val host = Host(keyGranted = false, playbackQuery = {
+            PlaybackProbe().onIsPlayingChanged(false)
+            true
+        })
+        WorkshopApi.instance = host
+        PlaybackProbe.clearPlaying()
+        try {
+            PlaybackProbe.readInitialPlaying()
+            assertEquals(false, PlaybackProbe.playing)
+        } finally {
+            PlaybackProbe.clearPlaying()
+        }
+    }
+
+    private fun plugin(host: Host, version: String = "1.20.0"): CuePlugin {
+        WorkshopApi.instance = host
+        // The fallback can stay closed in a headless test.
+        return CuePlugin(PluginContext("spw.cue.support", "0.3.0-test5", "test.spmod", version, Channel.Steam))
+    }
+
+    private class Host(
+        private val keyGranted: Boolean,
+        private val denyRegistration: Boolean = false,
+        private val playbackQuery: (() -> Boolean)? = null
+    ) : WorkshopApi {
         var keys = 0
         var closedKeys = 0
         var toasts = 0
@@ -86,7 +116,20 @@ class CuePluginLifecycleTest {
         override val ui = object : WorkshopApi.Ui {
             override fun toast(text: String, type: WorkshopApi.Ui.ToastType) { toasts++ }
         }
-        override val playback: WorkshopApi.Playback get() = error("Unexpected playback")
+        override val playback: WorkshopApi.Playback
+            get() {
+                val query = checkNotNull(playbackQuery) { "Unexpected playback" }
+                return object : WorkshopApi.Playback {
+                    override fun isPlaying() = query()
+                    override fun getCurrentMediaItem() = error("Unexpected media query")
+                    override fun seekTo(position: Long) = error("Unexpected seek")
+                    override fun changeExclusive(exclusive: Boolean) = error("Unexpected exclusive change")
+                    override fun pause() = error("Unexpected pause")
+                    override fun play() = error("Unexpected play")
+                    override fun previous() = error("Unexpected previous")
+                    override fun next() = error("Unexpected next")
+                }
+            }
         override val library: WorkshopApi.Library get() = error("Unexpected library")
         override val hookRegistrar: HookRegistrar get() = error("Unexpected Hook")
         override val manager = object : WorkshopApi.Manager {
@@ -103,6 +146,7 @@ class CuePluginLifecycleTest {
                 override fun unregister(actionId: String) = error("Unexpected unregister")
             }
 
+            @Deprecated("Implements the legacy Workshop API overload")
             override fun createConfigManager(pluginId: String): ConfigManager = createConfigManager()
             override fun createConfigManager(): ConfigManager {
                 if (lookups.getAndIncrement() != 0) return second

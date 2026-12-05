@@ -108,9 +108,7 @@ internal class HostMiniPlayerText {
         }
         for (info in Recomposer.runningRecomposers.value) info.observe(observer)?.dispose()
         for (composition in compositions) {
-            val getter = runCatching { composition.javaClass.getMethod("getComposer\$runtime") }.getOrNull()
-                ?: continue
-            val composer = getter.invoke(composition) as? Composer ?: continue
+            val composer = nativeCompositionComposer(composition) ?: continue
             for (group in groups(composer.compositionData)) {
                 if (group.key !in titleGroups || group.data.none { it === item }) continue
                 val text = if (role == Role.TITLE) {
@@ -187,3 +185,14 @@ internal class HostMiniPlayerText {
             it.contains("Landroidx/compose/runtime/Composer;") && it.endsWith(")V")
     }
 }
+
+private val composerAccessors = object : ClassValue<Method?>() {
+    override fun computeValue(type: Class<*>): Method? = type.methods.singleOrNull { method ->
+        method.name.substringBefore('$') == "getComposer" && method.parameterCount == 0 &&
+            Composer::class.java.isAssignableFrom(method.returnType)
+    }
+}
+
+@OptIn(ExperimentalComposeRuntimeApi::class)
+internal fun nativeCompositionComposer(composition: ObservableComposition): Composer? =
+    composerAccessors.get(composition.javaClass)?.invoke(composition) as? Composer

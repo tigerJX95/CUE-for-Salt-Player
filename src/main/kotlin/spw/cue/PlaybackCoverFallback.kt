@@ -43,17 +43,18 @@ internal class PlaybackCoverFallback(
     private val refresh = MutableStateFlow<Refresh?>(null)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var published: Published? = null
-    private fun interceptNativeCover(nativeCover: Any?): Boolean {
+    private fun interceptNativeCover(nativeCover: Any?, sourceId: String?): Boolean {
         if (!running()) return false
         var skip = false
         guarded {
             val service = host.service()
             synchronized(host.lock.get(service)) {
                 if (!running()) return@synchronized
+                val item = playback.current.value
+                if (sourceId != item?.let { playback.id.invoke(it) as? String }) return@synchronized
                 if (nativeCover != null) {
                     transition.nativePublished()
                 } else {
-                    val item = playback.current.value
                     skip = transition.interceptMissing(item, audioOf(item) != null) { image ->
                         publish(service, checkNotNull(item), image)
                     }
@@ -75,8 +76,10 @@ internal class PlaybackCoverFallback(
 
     init {
         scope.launch {
-            host.events.collect { owner ->
-                if (owner == null && running()) guarded(::restoreAfterNativeClear)
+            host.events.collect { cover ->
+                if (cover != null && host.bitmap(cover) == null && running()) {
+                    guarded { restoreAfterNativeClear(host.sourceId(cover)) }
+                }
             }
         }
         scope.launch {
@@ -112,11 +115,13 @@ internal class PlaybackCoverFallback(
     private fun audioOf(item: Any?): Path? =
         item?.let { LibraryProbe.localPath(playback.path.invoke(it) as? String) }
 
-    private fun restoreAfterNativeClear() {
+    private fun restoreAfterNativeClear(sourceId: String?) {
         val service = host.service()
         synchronized(host.lock.get(service)) {
-            if (!running() || host.owner.get(service) != null || host.events.replayCache.lastOrNull() != null) return
+            if (!running() || host.owner.get(service) != null) return
+            if (host.events.replayCache.lastOrNull()?.let(host::bitmap) != null) return
             val item = playback.current.value ?: return
+            if (playback.id.invoke(item) != sourceId) return
             transition.restoreAfterNativeClear(item) { publish(service, item, it) }
         }
     }
@@ -178,13 +183,14 @@ internal class PlaybackCoverFallback(
             return
         }
         val previous = ownedFallback(service, host.owner.get(service))
+        val sourceId = playback.id.invoke(item) as? String
         try {
-            host.publish(service, fallback)
+            host.publish(service, fallback, sourceId)
             published = fallback?.let { Published(service, it) }
         } catch (error: Throwable) {
             if (fallback != null) {
                 try {
-                    host.publish(service, null)
+                    host.publish(service, null, sourceId)
                 } finally {
                     fallback.close()
                 }
@@ -206,18 +212,19 @@ internal class PlaybackCoverFallback(
         val service = host.service()
         synchronized(host.lock.get(service)) {
             if (!stopped.get() && playback.current.value != null) return
+            val sourceId = playback.current.value?.let { playback.id.invoke(it) as? String }
             val deferred = transition.reset()
             val previous = published
             published = null
             val owner = host.owner.get(service)
             if (previous != null && previous.service === service && owner === previous.image) {
                 try {
-                    host.publish(service, null)
+                    host.publish(service, null, sourceId)
                 } finally {
                     previous.image.close()
                 }
             } else if (deferred && owner == null) {
-                host.publish(service, null)
+                host.publish(service, null, sourceId)
             }
         }
     }
@@ -261,8 +268,11 @@ internal class PlaybackCoverFallback(
         private val monitor = HostCatalog.type("com.xuncorp.voxzen.service.PlaybackMonitor")
         private val monitorInstance = monitor.getField("INSTANCE").get(null)
         private val monitorMethods = HostCatalog.type(monitor.name + "Kt")
-        val events = monitorMethods.getMethod("getImageBitmap", monitor).invoke(null, monitorInstance) as SharedFlow<*>
-        private val update = monitorMethods.getMethod("updateImageBitmap", monitor, owner.type)
+        private val content = HostCatalog.type("com.xuncorp.voxzen.service.PlaybackCoverContent")
+        private val readBitmap = content.getMethod("getBitmap")
+        private val readSourceId = content.getMethod("getSourceId")
+        val events = monitorMethods.getMethod("getCoverContent", monitor).invoke(null, monitorInstance) as SharedFlow<*>
+        private val update = monitorMethods.getMethod("updateImageBitmap", monitor, owner.type, String::class.java)
         private val cache = HostCatalog.type("com.xuncorp.voxzen.image.ScaledImageBitmapCacheKt")
             .getMethod("getSharedScaledImageBitmapCache")
         private val onSourceChanged = cache.returnType.getMethod("onSourceChanged", owner.type)
@@ -273,12 +283,16 @@ internal class PlaybackCoverFallback(
             check(Modifier.isStatic(update.modifiers) && update.returnType == Void.TYPE)
         }
 
-        fun interceptMonitor(intercept: (Any?) -> Boolean): AutoCloseable =
+        fun bitmap(cover: Any): Any? = readBitmap.invoke(cover)
+
+        fun sourceId(cover: Any): String? = readSourceId.invoke(cover) as? String
+
+        fun interceptMonitor(intercept: (Any?, String?) -> Boolean): AutoCloseable =
             WorkshopApi.hookRegistrar.hookMethod(
                 update.declaringClass.name, update.name, update.parameterTypes.map { it.name }, 50
             ) {
                 before { call ->
-                    if (!call.isOriginalSkipped && intercept(call.args[1])) call.setResult(null)
+                    if (!call.isOriginalSkipped && intercept(call.args[1], call.args[2] as? String)) call.setResult(null)
                 }
             }
 
@@ -287,10 +301,10 @@ internal class PlaybackCoverFallback(
         fun createOwner(image: ImageBitmap): AutoCloseable =
             ownerConstructor.newInstance(image.asSkiaBitmap()) as AutoCloseable
 
-        fun publish(service: Any, image: AutoCloseable?) {
+        fun publish(service: Any, image: AutoCloseable?, sourceId: String?) {
             owner.set(service, image)
             onSourceChanged.invoke(cache.invoke(null), image)
-            update.invoke(null, monitorInstance, image)
+            update.invoke(null, monitorInstance, image, sourceId)
         }
     }
 }

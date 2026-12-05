@@ -100,25 +100,50 @@ public class HostRegressionGate {
         System.out.println("PASS Songs locate attaches to the native scroll layout and reuses the host glyph");
     }
 
-    static void albumEndThroughHostFrame(Path folder,Object albumEnd,Method finish) throws Exception {
+    static void albumEndThroughHostFrame(Path folder,Object albumEnd,Method finish,Path audio,List<?> tracks) throws Exception {
         Class<?> frameType=type("com.xuncorp.voxzen.workshop.hooks.WorkshopMethodFrame");
         Constructor<?> frame=frameType.getConstructors()[0];
         MethodHandle original=MethodHandles.privateLookupIn(finish.getDeclaringClass(),MethodHandles.lookup()).unreflect(finish);
         Object site=frame.getParameterTypes()[1].getConstructor(int.class,Method.class,MethodHandle.class)
             .newInstance(1,finish,original);
         Object hooks=hookRegistrar(folder);
-        Object album=frame.newInstance(hooks,site,null,new Object[0]);
-        Object ordinary=frame.newInstance(hooks,site,null,new Object[0]);
+        Class<?> f0=type("kotlin.jvm.functions.Function0"), f2=type("kotlin.jvm.functions.Function2");
         Method intercept=albumEnd.getClass().getMethod("interceptNaturalEnd",
-            type("com.xuncorp.spw.workshop.api.hook.MethodHookParam"),type("kotlin.jvm.functions.Function0"));
-        intercept.invoke(albumEnd,album,function("kotlin.jvm.functions.Function0",true));
-        intercept.invoke(albumEnd,ordinary,function("kotlin.jvm.functions.Function0",false));
-        require(frameType.getMethod("isOriginalSkipped").invoke(album).equals(true) &&
-            frameType.getMethod("getResult").invoke(album)==null,
-            "An album continuation must stop the native queue from independently fetching another item");
-        require(frameType.getMethod("isOriginalSkipped").invoke(ordinary).equals(false),
-            "The native callback must handle the end of an ordinary track or the album's last disc");
-        System.out.println("PASS album natural end suppresses the native queue once through the real host hook frame");
+            type("com.xuncorp.spw.workshop.api.hook.MethodHookParam"),f0);
+        Class<?> mediaItem=type("com.xuncorp.spw.workshop.api.PlaybackExtensionPoint$MediaItem");
+        Object media=mediaItem.getConstructor(String.class,String.class,String.class,String.class,String.class,
+            String.class,int.class,String.class,int.class,long.class,boolean.class,boolean.class)
+            .newInstance("Whole album","Artist","Album","Artist",audio.toString(),"album",0,"",0,30_000L,false,true);
+        Object playback=function("com.xuncorp.spw.workshop.api.WorkshopApi$Playback",media);
+        Class<?> apiType=type("com.xuncorp.spw.workshop.api.WorkshopApi");
+        Field instance=type(apiType.getName()+"$Companion").getField("instance");
+        Object previous=instance.get(null);
+        Object sequenceCompanion=type("spw.cue.CueAlbumSequence").getField("Companion").get(null);
+        Method advance=sequenceCompanion.getClass().getMethod("advanceAtNativeEnd",String.class);
+        Method successor=sequenceCompanion.getClass().getMethod("hasNativeSuccessor",String.class);
+        List<Object> positions=new ArrayList<>();
+        Object albumCue=type("spw.cue.AlbumCue").getConstructor(List.class,long.class).newInstance(tracks,30_000L);
+        Object disc=type("spw.cue.CueAlbumSequence$Disc").getConstructor(String.class,Path.class,albumCue.getClass(),f2)
+            .newInstance("album",audio,albumCue,callback(f2.getName(),a->{ positions.add(a[0]); return null; }));
+        Class<?> sequenceType=type("spw.cue.CueAlbumSequence");
+        Object sequence=sequenceType.getConstructor(List.class,f0).newInstance(List.of(disc),function(f0.getName(),true));
+        try {
+            instance.set(null,function(apiType.getName(),playback));
+            sequenceType.getMethod("select",String.class,long.class,boolean.class).invoke(sequence,"album",10_000L,true);
+            for (String mode:List.of("CircleEnd","Random","RepeatOne","Circle")) {
+                boolean loops=mode.equals("Circle");
+                Object call=frame.newInstance(hooks,site,null,new Object[0]);
+                require(successor.invoke(sequenceCompanion,mode).equals(loops),"Only album list loop should own the final disc's next item: "+mode);
+                intercept.invoke(albumEnd,call,callback(f0.getName(),a->advance.invoke(sequenceCompanion,mode)!=null));
+                require(frameType.getMethod("isOriginalSkipped").invoke(call).equals(loops),
+                    "The real host end frame must suppress the next item in album list loop: "+mode);
+            }
+            require(positions.equals(List.of(10_000L,0L)),"Album list loop must play the first CUE track after the last one");
+        } finally {
+            sequenceCompanion.getClass().getMethod("clear").invoke(sequenceCompanion);
+            instance.set(null,previous);
+        }
+        System.out.println("PASS album list loop returns to the first CUE track through the host end frame");
     }
 
     static void wholeSongThroughHostFrame(Path folder,Object song,Object page,Object source,List<?> groups,String expectedArtist) throws Exception {
@@ -155,41 +180,32 @@ public class HostRegressionGate {
 
     static void nativeRowPalette() throws Exception {
         Class<?> presentation=type("spw.cue.NativeSongPresentationKt");
-        require(presentation.getMethod("nativeRowPaletteAvailable").invoke(null).equals(true),
-            "Native light and dark row palettes must be available");
-        Method bindingGetter=presentation.getDeclaredMethod("getRowPaletteBinding");
-        bindingGetter.setAccessible(true);
-        Object binding=bindingGetter.invoke(null);
-        Constructor<?> pair=(Constructor<?>)field(binding,"pair");
-        Constructor<?> palette=(Constructor<?>)field(binding,"palette");
-        int accent=(int)field(binding,"accentIndex");
-        int text=(int)field(binding,"textIndex");
-        require(accent!=text,"Accent and title must be separate palette entries");
-        List<List<Long>> originals=new ArrayList<>();
+        Class<?> palette=type("com.moriafly.salt.ui.SaltColors");
+        Method neutral=presentation.getMethod("neutralRowColors",palette);
+        Constructor<?> create=Arrays.stream(palette.getDeclaredConstructors())
+            .filter(c -> c.getParameterCount()>2 && Arrays.stream(c.getParameterTypes()).allMatch(t -> t==long.class))
+            .findFirst().orElseThrow();
+        require(create.trySetAccessible(),"SaltUI palette must be available");
+        List<Method> colorGetters=Arrays.stream(palette.getMethods()).filter(m -> m.getParameterCount()==0 &&
+            m.getReturnType()==long.class && m.getName().startsWith("get")).toList();
+        Method text=colorGetters.stream().filter(m -> m.getName().startsWith("getText-")).findFirst().orElseThrow();
+        Method highlight=colorGetters.stream().filter(m -> m.getName().startsWith("getHighlight-")).findFirst().orElseThrow();
         for (int variant=0; variant<2; variant++) {
-            List<Long> colors=new ArrayList<>();
-            for (int index=0; index<palette.getParameterCount(); index++) {
-                colors.add(0xff10203000000000L+(variant*40L+index)*0x100000000L);
+            Object[] arguments=new Object[create.getParameterCount()];
+            for (int index=0; index<arguments.length; index++) {
+                arguments[index]=0xff10203000000000L+(variant*40L+index)*0x100000000L;
             }
-            originals.add(colors);
+            Object original=create.newInstance(arguments);
+            Object before=highlight.invoke(original);
+            require(!before.equals(text.invoke(original)),"Accent and title must be separate palette entries");
+            Object modified=neutral.invoke(null,original);
+            for (Method getter:colorGetters) {
+                Method source=getter.equals(highlight)?text:getter;
+                require(getter.invoke(modified).equals(source.invoke(original)), "Changed unexpected SaltUI color: "+getter.getName());
+            }
+            require(highlight.invoke(original).equals(before),"Rows outside the override must keep the original accent");
         }
-        Object source=pair.newInstance(palette.newInstance(originals.get(0).toArray()),
-            palette.newInstance(originals.get(1).toArray()));
-        Method read=binding.getClass().getMethod("shadesOf",Object.class);
-        Method neutral=binding.getClass().getMethod("withNeutralAccent",List.class);
-        read.setAccessible(true);
-        neutral.setAccessible(true);
-        Object originalColors=read.invoke(binding,source);
-        require(originalColors.equals(originals),"Palette binding must preserve the packed colors");
-        Object neutralPalette=neutral.invoke(binding,originalColors);
-        List<List<Long>> expected=originals.stream().map(colors->{
-            List<Long> copy=new ArrayList<>(colors);
-            copy.set(accent,colors.get(text));
-            return copy;
-        }).toList();
-        require(read.invoke(binding,neutralPalette).equals(expected),"Only the accent should use the title color");
-        require(read.invoke(binding,source).equals(originals),"Rows outside the override must keep the original palette");
-        System.out.println("PASS native row color override keeps text visible in both palettes and preserves the shared theme");
+        System.out.println("PASS native row color override uses SaltUI without changing the shared theme");
     }
 
     static void retainedSongsOrder(Object hooks,Object page,Constructor<?> group,Object artistProjection,List<?> tracks,Object ordinary)
@@ -761,35 +777,98 @@ public class HostRegressionGate {
         return ctor.newInstance(values);
     }
 
+    static void verifyMiniPlayerLabelBinding(String placeholder,String artist,String releaseArtist) throws Exception {
+        Class<?> layoutType=type("androidx.compose.ui.node.LayoutNode");
+        Class<?> textType=type("androidx.compose.foundation.text.modifiers.TextStringSimpleNode");
+        Class<?> styleType=type("androidx.compose.ui.text.TextStyle");
+        Class<?> localeType=type("androidx.compose.ui.text.intl.LocaleList");
+        Class<?> resolverType=type("androidx.compose.ui.text.font.FontFamily$Resolver");
+        Object styles=styleType.getField("Companion").get(null);
+        Object locales=localeType.getField("Companion").get(null);
+        Object style=styles.getClass().getMethod("getDefault").invoke(styles);
+        Object locale=locales.getClass().getMethod("getEmpty").invoke(locales);
+        Object text=textType.getConstructor(String.class,styleType,resolverType,localeType,
+            int.class,boolean.class,int.class,int.class,type("androidx.compose.ui.graphics.ColorProducer"),
+            type("kotlin.jvm.internal.DefaultConstructorMarker"))
+            .newInstance(placeholder,style,function(resolverType.getName(),null),locale,1,true,1,1,null,null);
+
+        Class<?> bindingType=type("spw.cue.MiniPlayerLabelAnchor$HostTextNode");
+        Constructor<?> create=bindingType.getDeclaredConstructor();
+        require(create.trySetAccessible(),"Native label binder must be accessible");
+        Object binding=create.newInstance();
+        Method nodes=(Method)field(binding,"nodes");
+        Method visit=(Method)field(binding,"visit");
+        require(nodes.getDeclaringClass()==layoutType && nodes.getReturnType()==visit.getDeclaringClass(),
+            "The host layout and traversal methods must use the same node chain type");
+        Method read=bindingType.getMethod("read",type("androidx.compose.ui.Modifier$Node"));
+        Method write=bindingType.getMethod("write",type("androidx.compose.ui.Modifier$Node"),String.class);
+        for (Method method:List.of(read,write)) require(method.trySetAccessible(),"Native label method inaccessible");
+        require(placeholder.equals(read.invoke(binding,text)),"Expected to read the native placeholder");
+        write.invoke(binding,text,artist);
+        require(artist.equals(read.invoke(binding,text)),"The resolved album artist must replace the native placeholder");
+        write.invoke(binding,text,releaseArtist);
+        require(releaseArtist.equals(read.invoke(binding,text)),"A new source's resolved credit must replace the previous artist");
+        write.invoke(binding,text,placeholder);
+        require(placeholder.equals(read.invoke(binding,text)),"The original label must be restorable");
+
+        var context=type("kotlin.coroutines.EmptyCoroutineContext").getField("INSTANCE").get(null);
+        var recomposerType=type("androidx.compose.runtime.Recomposer");
+        var recomposer=recomposerType.getConstructor(type("kotlin.coroutines.CoroutineContext")).newInstance(context);
+        var compositionType=type("androidx.compose.runtime.CompositionImpl");
+        var applier=type("androidx.compose.runtime.Applier");
+        var composition=compositionType.getConstructor(type("androidx.compose.runtime.CompositionContext"),applier)
+            .newInstance(recomposer,function(applier.getName(),null));
+        try {
+            var lookup=type("spw.cue.HostMiniPlayerTextKt").getMethod("nativeCompositionComposer",
+                type("androidx.compose.runtime.tooling.ObservableComposition"));
+            require(type("androidx.compose.runtime.Composer").isInstance(lookup.invoke(null,composition)),
+                "The native composition must provide its composer so existing labels can be located");
+        } finally {
+            try { compositionType.getMethod("dispose").invoke(composition); }
+            finally { recomposerType.getMethod("cancel").invoke(recomposer); }
+        }
+        System.out.println("PASS resolved whole-file credits update and restore the native Compose label");
+    }
+
     static void verifyWholeFileArtist(Object sheet,Method converter,Path audio) throws Exception {
         Class<?> playback=type("spw.cue.HostCurrentPlayback");
         Object current=playback.getConstructor().newInstance();
         Method artist=playback.getMethod("trackArtist",Object.class), albumArtist=playback.getMethod("albumArtist",Object.class);
-        Method fallback=sheet.getClass().getMethod("wholeFileArtistFallback",String.class,String.class);
-        Object albumOnly=converter.invoke(null,track(audio,"album-only","","Album Artist"));
+        Method title=playback.getMethod("title",Object.class);
+        Object probe=singleton("spw.cue.LibraryProbe");
+        Method fallback=probe.getClass().getMethod("wholeFileArtistFallback",sheet.getClass(),Path.class,
+            String.class,String.class,String.class,String.class);
+        String placeholder="未知艺术家";
+        Object albumOnly=converter.invoke(null,track(audio,"album-only",placeholder,"胡伟立"));
         Object credited=converter.invoke(null,track(audio,"credited","Track Artist","Album Artist"));
         Object unknown=converter.invoke(null,track(audio,"unknown","",""));
-        require("Album Artist".equals(fallback.invoke(sheet,artist.invoke(current,albumOnly),albumArtist.invoke(current,albumOnly))) &&
-            "Track Artist".equals(artist.invoke(current,credited)) &&
-            fallback.invoke(sheet,artist.invoke(current,credited),albumArtist.invoke(current,credited))==null &&
-            fallback.invoke(sheet,artist.invoke(current,unknown),albumArtist.invoke(current,unknown))==null,
-            "A CUE whole file must use the album credit only when the real native media has no track artist");
+        String resolvedAlbum=(String)fallback.invoke(probe,sheet,audio,null,title.invoke(current,albumOnly),
+            artist.invoke(current,albumOnly),albumArtist.invoke(current,albumOnly));
+        require("胡伟立".equals(resolvedAlbum),"A native unknown-artist placeholder must fall back to the album credit");
+        require("Track Artist".equals(artist.invoke(current,credited)) &&
+            fallback.invoke(probe,sheet,audio,null,title.invoke(current,credited),
+                artist.invoke(current,credited),albumArtist.invoke(current,credited))==null,
+            "An existing native track artist must take precedence over the album credit");
+        require(fallback.invoke(probe,sheet,audio,null,title.invoke(current,unknown),
+            artist.invoke(current,unknown),albumArtist.invoke(current,unknown))==null,
+            "A source without a real credit must retain the native unknown-artist label");
         Path release=audio.resolveSibling("成龙&辛晓琪.-.[醉拳Ⅱ 电影原声带].wav");
         Path cue=Files.writeString(audio.resolveSibling("release-credit.cue"),
             "FILE \""+release.getFileName()+"\" WAVE\nTRACK 01 AUDIO\nPERFORMER Guest\nINDEX 01 00:00:00\n");
         Object parser=singleton("spw.cue.CueParser");
         Object releaseSheet=parser.getClass().getMethod("read",Path.class).invoke(parser,cue);
         Object untagged=converter.invoke(null,track(release,"untagged","",""));
-        Object probe=singleton("spw.cue.LibraryProbe");
-        Method releaseFallback=probe.getClass().getMethod("wholeFileArtistFallback",sheet.getClass(),Path.class,
-            String.class,String.class,String.class,String.class);
-        require("成龙&辛晓琪".equals(releaseFallback.invoke(probe,releaseSheet,release,null,
-            playback.getMethod("title",Object.class).invoke(current,untagged),artist.invoke(current,untagged),
-            albumArtist.invoke(current,untagged))),"An untagged native media item must resolve the explicit release-name credit");
+        String resolvedRelease=(String)fallback.invoke(probe,releaseSheet,release,null,title.invoke(current,untagged),
+            artist.invoke(current,untagged),albumArtist.invoke(current,untagged));
+        require("成龙&辛晓琪".equals(resolvedRelease),"An untagged native media item must resolve the explicit release-name credit");
         Object miniText=type("spw.cue.HostMiniPlayerText").getConstructor().newInstance();
         require(((Map<?,?>)field(miniText,"roles")).values().stream().anyMatch(role->((Enum<?>)role).name().equals("ARTIST")),
             "The host mini-player artist label must be a bound text role");
-        System.out.println("PASS whole-file mini player artist fallback uses the album credit from native media");
+        Method getArtistGroups=miniText.getClass().getDeclaredMethod("getArtistGroups");
+        require(getArtistGroups.trySetAccessible() && !((Set<?>)getArtistGroups.invoke(miniText)).isEmpty(),
+            "The host mini-player must locate its already-rendered artist text group");
+        System.out.println("PASS whole-file artist fallback and existing host artist group");
+        verifyMiniPlayerLabelBinding(placeholder,resolvedAlbum,resolvedRelease);
     }
 
     static void verifyAlbumActionPlacement(Object album,List<?> tracks) throws Exception {
@@ -872,9 +951,21 @@ public class HostRegressionGate {
         require(Files.isRegularFile(plugin) && Files.isRegularFile(host),"Plugin and host archive must exist");
         try(URLClassLoader isolated=new URLClassLoader(new URL[]{plugin.toUri().toURL(),host.toUri().toURL()},ClassLoader.getPlatformClassLoader())) {
             loader=isolated;
+            require(type("com.xuncorp.spw.workshop.api.WorkshopApi$Playback").getMethod("isPlaying").getReturnType()==boolean.class,
+                "The gate requires the SPW 1.20.0 Workshop playback interface");
+            require(Arrays.stream(type("com.moriafly.salt.ui.popup.PopupActionMenuKt").getDeclaredMethods())
+                .anyMatch(method -> method.getName().startsWith("PopupActionMenu")),
+                "The gate requires the SaltUI menu provided by SPW 1.20.0");
             Object catalog=singleton("spw.cue.HostCatalog");
             catalog.getClass().getMethod("prepare").invoke(catalog);
             nativeRowPalette();
+            for (String binding:List.of("HostCurrentPlayback","HostCueQueue","HostMiniSeekbar","HostMiniPlayerText",
+                    "PlaybackCoverFallback$HostArtwork","NativeMiniPlayerCue$HostAlbumRow")) {
+                Constructor<?> constructor=type("spw.cue."+binding).getDeclaredConstructor();
+                require(constructor.trySetAccessible(),"Host binding must be accessible: "+binding);
+                constructor.newInstance();
+            }
+            System.out.println("PASS playback state, mini player progress and cover bindings");
             Object album=resolve("spw.cue.AlbumHookTarget");
             require(album.getClass().getMethod("getCover").invoke(album)!=null,"Album cover binding missing");
             require(album.getClass().getMethod("getPlayback").invoke(album)!=null,"Album playback binding missing");
@@ -882,7 +973,7 @@ public class HostRegressionGate {
             Method image=(Method)cover.getClass().getMethod("getRender").invoke(cover);
             Class<?> coverOwner=type("com.xuncorp.voxzen.service.PlaybackService").getDeclaredField("imageBitmapOwner").getType();
             Class<?> playbackMonitor=type("com.xuncorp.voxzen.service.PlaybackMonitor");
-            Method publishCover=type(playbackMonitor.getName()+"Kt").getMethod("updateImageBitmap",playbackMonitor,coverOwner);
+            Method publishCover=type(playbackMonitor.getName()+"Kt").getMethod("updateImageBitmap",playbackMonitor,coverOwner,String.class);
             require(publishCover.getReturnType()==void.class,"Cover transition needs the native void publication point");
             verifyHookRegistration(catalog,publishCover);
             System.out.println("PASS playback cover notification accepts the Workshop hook");
@@ -894,6 +985,7 @@ public class HostRegressionGate {
             require(field(cover,"platformPath")!=null,"Cover audio-path conversion missing");
             Object song=resolve("spw.cue.SongHookTarget");
             Method nativeList=(Method)song.getClass().getMethod("getNativeList").invoke(song);
+            require(song.getClass().getMethod("getSelection").invoke(song)!=null,"Songs multi-select binding missing");
             verifySongsLocate(catalog,nativeList);
             verifySongRowInput(song);
             Object companion=type("spw.cue.ArtistSongTarget").getField("Companion").get(null);
@@ -935,7 +1027,7 @@ public class HostRegressionGate {
                 Object parser=singleton("spw.cue.CueParser");
                 Object sheet=parser.getClass().getMethod("read",Path.class).invoke(parser,cue);
                 List<?> endingCueTracks=(List<?>)sheet.getClass().getMethod("getTracks").invoke(sheet);
-                albumEndThroughHostFrame(Files.createDirectory(folder.resolve("album-end-plugins")),albumEnd,finish);
+                albumEndThroughHostFrame(Files.createDirectory(folder.resolve("album-end-plugins")),albumEnd,finish,audio,endingCueTracks);
                 if (!taskbarMarkers.isEmpty()) {
                     taskbarProgressThroughHostFrame(Files.createDirectory(folder.resolve("host-plugins")),endingCueTracks);
                 }

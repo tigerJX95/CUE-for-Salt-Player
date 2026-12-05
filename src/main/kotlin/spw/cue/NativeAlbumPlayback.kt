@@ -18,10 +18,9 @@ internal class NativeAlbumPlayback private constructor(
 
     fun playAt(
         track: AlbumHookTarget.Track, position: Long, switchSource: Boolean,
-        context: List<AlbumHookTarget.Track> = emptyList(), afterDisc: CueAlbumSequence.Disc? = null,
-        replaceQueue: Boolean = false
+        context: List<AlbumHookTarget.Track> = emptyList(), replaceQueue: Boolean = false
     ) {
-        playAt(nativeSource(track), position, switchSource, afterDisc, replaceQueue) { context.map(::nativeSource) }
+        playAt(nativeSource(track), position, switchSource, replaceQueue) { context.map(::nativeSource) }
     }
 
     fun playbackMode(): String? = queue?.mode()
@@ -50,7 +49,7 @@ internal class NativeAlbumPlayback private constructor(
 
     private fun playAt(
         target: CuePlaybackSource, position: Long, switchSource: Boolean,
-        afterDisc: CueAlbumSequence.Disc? = null, replaceQueue: Boolean = false, context: () -> List<CuePlaybackSource>
+        replaceQueue: Boolean = false, context: () -> List<CuePlaybackSource>
     ) {
         val controller = instance.get(null)
         val currentQueue = runCatching { queue?.snapshot() }.getOrNull()
@@ -58,10 +57,8 @@ internal class NativeAlbumPlayback private constructor(
         val alreadyComplete = existing.size > 1 && existing.any {
             it.id == target.id || target.audio != null && it.audio == target.audio
         }
-        val selected = if (replaceQueue) cuePlaybackScope(emptyList(), context(), target) else afterDisc?.let {
-            followAlbumDisc(existing, it.id, it.audio, target, runCatching { queue?.currentIndex() }.getOrNull())
-        }
-            ?: cuePlaybackScope(existing, if (alreadyComplete) emptyList() else context(), target)
+        val visible = if (replaceQueue || !alreadyComplete) context() else emptyList()
+        val selected = cuePlaybackScope(existing, visible, target, replaceQueue)
         val repairSingleFile = selected.sources.size > 1 && existing.size <= 1
         if (switchSource || repairSingleFile || replaceQueue) {
             if (selected.sources.size > 1) {

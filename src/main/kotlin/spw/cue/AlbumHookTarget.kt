@@ -58,7 +58,6 @@ internal class AlbumHookTarget(
             val composer = HostCatalog.type("androidx.compose.runtime.Composer")
             val padding = HostCatalog.type("androidx.compose.foundation.layout.PaddingValues")
             val int = Int::class.javaPrimitiveType
-            val bool = Boolean::class.javaPrimitiveType
             val decorators = HostCatalog.candidates("AlbumContentScreen.kt:").map(HostCatalog::type)
             val gridCovers = HostCatalog.candidates("AlbumCover (AlbumCover.kt:")
             val songCovers = HostCatalog.candidates("TrackItemContent (TrackItem.kt:")
@@ -84,13 +83,7 @@ internal class AlbumHookTarget(
             val entities = checkNotNull(group.declaredFields.singleOrNull { it.type == List::class.java })
             check(entities.trySetAccessible()) { "无法读取专辑曲目分组" }
 
-            val builder = checkNotNull(trackList.declaredMethods.singleOrNull { method ->
-                val types = method.parameterTypes
-                Modifier.isPrivate(method.modifiers) && Modifier.isStatic(method.modifiers) &&
-                    method.returnType == Unit::class.java && types.size == 16 &&
-                    types[0] == List::class.java && types[1] == bool && types[2] == list.parameterTypes[6] &&
-                    types[3] == Function2::class.java && types.last().isInterface
-            }) { "无法确认曲目列表构建器" }
+            val builder = HostCatalog.trackListBuilder(list)
             val scope = builder.parameterTypes.last()
             val item = checkNotNull(scope.declaredMethods.singleOrNull {
                 Modifier.isPublic(it.modifiers) && Modifier.isStatic(it.modifiers) && it.returnType == Void.TYPE &&

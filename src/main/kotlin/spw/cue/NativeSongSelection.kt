@@ -3,10 +3,11 @@ package spw.cue
 import androidx.compose.runtime.Composer
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.currentComposer
+import com.moriafly.salt.ui.UnstableSaltUiApi
+import com.moriafly.salt.ui.popup.PopupMenuAnchor
+import com.moriafly.salt.ui.popup.PopupState
 import com.xuncorp.spw.workshop.api.UnstableSpwWorkshopApi
 import com.xuncorp.spw.workshop.api.WorkshopApi
-import java.lang.classfile.Instruction
-import java.lang.classfile.Opcode
 import java.lang.classfile.constantpool.StringEntry
 import java.lang.classfile.instruction.ConstantInstruction.LoadConstantInstruction
 import java.lang.reflect.InvocationTargetException
@@ -15,15 +16,13 @@ import java.lang.reflect.Modifier
 
 internal const val CUE_SONG_KEY_PREFIX = "spw.cue.support:songs:"
 
-@OptIn(UnstableSpwWorkshopApi::class)
+@OptIn(UnstableSpwWorkshopApi::class, UnstableSaltUiApi::class)
 internal class NativeSongSelection private constructor(
     val groupSetter: Method,
     private val scrollState: Method,
     private val selectedKeys: Method,
     private val setSelectedKeys: Method,
     private val popup: Method,
-    private val popupOpen: Method,
-    private val closePopup: Method,
     private val listOwner: Class<*>
 ) {
     fun state(selector: Any?): Any? = selector?.let { scrollState.invoke(it) }
@@ -43,23 +42,23 @@ internal class NativeSongSelection private constructor(
 
     fun guardBatchMenu(trackId: (Any) -> String): AutoCloseable =
         WorkshopApi.hookRegistrar.replaceComposable(
-            popup.declaringClass.name, popup.name, listOwner.name, popup.parameterTypes.take(3).map { it.name }, 50
+            popup.declaringClass.name, popup.name, listOwner.name, popup.parameterTypes.take(4).map { it.name }, 50
         ) { call ->
             val args = call.arguments
-            val state = args[0]!!
+            val state = args[0] as PopupState
             val selected = args[1] as Set<*>
             if (selected.any { it != null && trackId(it).startsWith(CUE_SONG_KEY_PREFIX) }) {
                 // The host's batch menu expects persisted file IDs and file-level playback.
-                if (popupOpen.invoke(state) == true) {
+                if (state.expend) {
                     LaunchedEffect(state) {
-                        closePopup.invoke(state)
+                        state.dismiss()
                         WorkshopApi.ui.toast("含 CUE 分轨的选择暂不支持批量操作", WorkshopApi.Ui.ToastType.Warning)
                     }
                 }
             } else {
                 val composer = currentComposer
                 try {
-                    popup.invoke(null, args[0], args[1], args[2], composer, 0, 0)
+                    popup.invoke(null, args[0], args[1], args[2], args[3], composer, 0, 0)
                 } catch (error: InvocationTargetException) {
                     throw error.targetException
                 }
@@ -87,20 +86,16 @@ internal class NativeSongSelection private constructor(
                 ";Ljava/util/Set;" in it.type().stringValue() &&
                     it.type().stringValue().endsWith(";Landroidx/compose/runtime/Composer;II)V")
             }.map(HostCatalog::resolve).distinct().single { method ->
-                Modifier.isStatic(method.modifiers) && method.parameterCount == 6 &&
+                Modifier.isStatic(method.modifiers) && method.parameterCount == 7 &&
+                    method.parameterTypes[0] == PopupState::class.java &&
                     method.parameterTypes[1] == Set::class.java &&
+                    method.parameterTypes[3] == PopupMenuAnchor::class.java &&
                     HostCatalog.code(method).filterIsInstance<LoadConstantInstruction>().any {
                         (it.constantEntry() as? StringEntry)?.stringValue()?.contains("MultipleTrackPopupMenu (") == true
                     }
             }
             HostCatalog.requireSingleCall(owner, popup)
-            val popupType = popup.parameterTypes[0]
-            val open = popupType.methods.single { it.parameterCount == 0 && it.returnType == Boolean::class.javaPrimitiveType }
-            val close = popupType.methods.single { method ->
-                method.parameterCount == 0 && method.returnType == Void.TYPE &&
-                    HostCatalog.code(method).filterIsInstance<Instruction>().any { it.opcode() == Opcode.ICONST_0 }
-            }
-            NativeSongSelection(setter, scroll, keys, write, popup, open, close, owner)
+            NativeSongSelection(setter, scroll, keys, write, popup, owner)
         }.getOrNull()
     }
 }
