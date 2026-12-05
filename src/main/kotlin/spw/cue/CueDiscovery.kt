@@ -10,6 +10,14 @@ import java.nio.file.attribute.FileTime
 
 internal data class LocatedCue(val path: Path, val sheet: CueSheet)
 
+internal enum class CueDiscoveryIssue(val label: String) {
+    NoCue("没有找到外置或可用的内嵌 CUE"),
+    UnreadableCue("候选 CUE 无法读取或解析"),
+    NoMatchingTracks("候选 CUE 没有引用此音频的有效分轨，请检查 FILE 行"),
+    UnavailableDirectory("无法扫描音频目录或专辑父目录，可能超出扫描上限"),
+    AmbiguousCue("有多份 CUE 同时指向此音频，请手动打开要查看的 CUE")
+}
+
 private val discDirectory = Regex("(?:cd|disc|disk|光盘|碟片)[\\s._-]*[0-9]{1,3}", RegexOption.IGNORE_CASE)
 
 internal fun discAlbumDirectory(directory: Path): Path? = directory.parent?.takeIf {
@@ -94,33 +102,55 @@ internal object CueDiscovery {
     ): Map<Path, LocatedCue> = (cached - sources) + findAll(sources, active = active)
 
     fun findAll(
-        audioFiles: Collection<Path>, cache: ParsedCueCache? = null, active: () -> Boolean
+        audioFiles: Collection<Path>, cache: ParsedCueCache? = null,
+        issues: MutableMap<Path, CueDiscoveryIssue>? = null, active: () -> Boolean
     ): Map<Path, LocatedCue> = buildMap {
         val scanned = cache?.let { mutableSetOf<Path>() }
         val remaining = mutableListOf<Path>()
 
-        fun resolve(candidates: List<Path>, available: Set<Path>) {
+        fun record(audio: Path, issue: CueDiscoveryIssue) {
+            if (issues != null && issue > (issues[audio] ?: CueDiscoveryIssue.NoCue)) issues[audio] = issue
+        }
+
+        fun resolve(candidates: List<Path>?, available: Set<Path>) {
             val byAudio = mutableMapOf<Path, MutableList<LocatedCue>>()
-            for (path in candidates) {
+            var parsedAny = false
+            for (path in candidates.orEmpty()) {
                 checkActive(active)
                 scanned?.add(path)
                 val cue = (if (cache == null) read(path) else cache.load(path)) ?: continue
+                parsedAny = true
                 for (audio in cue.sheet.tracks.map { it.audio }.distinct()) {
                     if (audio in available) byAudio.getOrPut(audio, ::mutableListOf).add(cue)
                 }
             }
             for ((audio, matches) in byAudio) {
                 val preferred = matches.filter { stem(it.path) == stem(audio) }.ifEmpty { matches }
-                preferred.singleOrNull()?.let { put(audio, it) }
+                val cue = preferred.singleOrNull()
+                if (cue == null) record(audio, CueDiscoveryIssue.AmbiguousCue) else put(audio, cue)
             }
             // A conflict at this level needs manual selection rather than a different source.
-            remaining.addAll(available - byAudio.keys)
+            val unmatched = available - byAudio.keys
+            remaining.addAll(unmatched)
+            if (issues != null) {
+                val issue = when {
+                    candidates == null -> CueDiscoveryIssue.UnavailableDirectory
+                    parsedAny -> CueDiscoveryIssue.NoMatchingTracks
+                    candidates.isNotEmpty() -> CueDiscoveryIssue.UnreadableCue
+                    else -> CueDiscoveryIssue.NoCue
+                }
+                unmatched.forEach { record(it, issue) }
+            }
         }
 
         for ((folder, files) in audioFiles.groupBy { it.parent }) {
             checkActive(active)
             if (folder == null) continue
-            val candidates = candidatesOrNull(folder) ?: continue
+            val candidates = candidatesOrNull(folder)
+            if (candidates == null) {
+                if (issues != null) files.forEach { record(it, CueDiscoveryIssue.UnavailableDirectory) }
+                continue
+            }
             resolve(candidates, files.toHashSet())
         }
 
@@ -129,12 +159,13 @@ internal object CueDiscovery {
         for ((folder, files) in parentGroups) {
             checkActive(active)
             if (folder == null) remaining.addAll(files)
-            else resolve(candidatesOrNull(folder).orEmpty(), files.toHashSet())
+            else resolve(candidatesOrNull(folder), files.toHashSet())
         }
         for (audio in remaining) {
             checkActive(active)
             EmbeddedFlacCue.find(audio)?.let { put(audio, it) }
         }
+        issues?.keys?.removeAll(keys)
         if (scanned != null) cache.retainScanned(scanned)
     }
 
@@ -180,6 +211,8 @@ internal object CueDiscovery {
         } catch (_: IllegalArgumentException) {
             null
         } catch (_: IOException) {
+            null
+        } catch (_: SecurityException) {
             null
         }
     }

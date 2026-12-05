@@ -5,29 +5,32 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose' version '2.4.20'
 }
 
-def releasedVersion = '0.9.0'
+def releasedVersion = '1.0.0'
 version = providers.gradleProperty('previewVersion').getOrElse(releasedVersion)
 
 java {
-    sourceCompatibility = JavaVersion.VERSION_17
-    targetCompatibility = JavaVersion.VERSION_17
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
 }
 
 kotlin {
-    compilerOptions.jvmTarget = JvmTarget.JVM_17
+    compilerOptions.jvmTarget = JvmTarget.JVM_21
 }
 
-def workshopApi = 'com.github.Moriafly.spw-workshop-api:spw-workshop-api:0.1.0-dev22'
+def workshopApi = 'com.github.Moriafly.spw-workshop-api:spw-workshop-api:0.1.0-dev25'
+def composeVersion = '1.13.0'
+def saltUi = 'io.github.moriafly:salt-ui-desktop:3.1.0'
 def pf4j = 'org.pf4j:pf4j:3.12.0'
 def kotlinStdlib = 'org.jetbrains.kotlin:kotlin-stdlib:2.4.20'
 
 dependencies {
-    compileOnly 'org.jetbrains.compose.foundation:foundation-desktop:1.12.0'
+    compileOnly "org.jetbrains.compose.foundation:foundation-desktop:${composeVersion}"
+    compileOnly saltUi
     compileOnly 'org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2'
     compileOnly workshopApi
     compileOnly pf4j
     compileOnly kotlinStdlib
-    testImplementation 'androidx.compose.runtime:runtime-desktop:1.12.0'
+    testImplementation "androidx.compose.runtime:runtime-desktop:${composeVersion}"
     testRuntimeOnly 'org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2'
     testImplementation workshopApi
     testImplementation pf4j

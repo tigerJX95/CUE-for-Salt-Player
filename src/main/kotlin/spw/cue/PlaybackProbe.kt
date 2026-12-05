@@ -1,7 +1,9 @@
 package spw.cue
 
 import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint
+import com.xuncorp.spw.workshop.api.WorkshopApi
 import org.pf4j.Extension
+import java.util.concurrent.atomic.AtomicReference
 
 @Extension
 class PlaybackProbe : PlaybackExtensionPoint {
@@ -20,7 +22,7 @@ class PlaybackProbe : PlaybackExtensionPoint {
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
-        playing = isPlaying
+        playingState.set(if (isPlaying) PlayingState.Playing else PlayingState.NotPlaying)
         if (isPlaying) mediaChanged?.invoke()
     }
 
@@ -34,7 +36,19 @@ class PlaybackProbe : PlaybackExtensionPoint {
 
     companion object {
         @Volatile internal var queuePlaybackOwnsEnd: (() -> Boolean)? = null
-        @Volatile internal var playing: Boolean? = null
+        private enum class PlayingState(val playing: Boolean) { Playing(true), NotPlaying(false) }
+        private val playingState = AtomicReference<PlayingState>()
+        internal val playing: Boolean? get() = playingState.get()?.playing
+
+        internal fun readInitialPlaying() {
+            if (playingState.get() != null) return
+            val observed = runCatching { WorkshopApi.playback.isPlaying() }.getOrNull() ?: return
+            playingState.compareAndSet(null, if (observed) PlayingState.Playing else PlayingState.NotPlaying)
+        }
+
+        internal fun clearPlaying() {
+            playingState.set(null)
+        }
         @Volatile internal var mediaChanged: (() -> Unit)? = null
         @Volatile internal var lastSeek: Sample? = null
             private set

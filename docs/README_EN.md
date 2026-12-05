@@ -4,14 +4,17 @@
 
 A desktop Salt Player plugin for external CUE sheets and CUE data embedded in FLAC files. Browse, search, and play individual tracks in Album Details and Songs.
 
-**Current version v0.9.0 · 2026-11-28**
+**Current version v1.0.0 · 2026-12-05**
 
-- **One CUE sheet across disc folders.** Place a CUE sheet in the album folder and reference audio in CD1, CD2, or other disc folders. Refresh CUE updates the tracks for discs that share the sheet.
-- **Track management.** Manage tracks updates when the album’s CUE sheets are refreshed and retains search, filters, and selections that still exist. Each disc uses its matching sheet when audio tags lack an album or artist.
-- **Playback bar refresh.** Refreshing CUE during playback updates track details without briefly showing the full-length file title.
-- **Full-length artist credits.** When the track artist is missing, the plugin checks the album artist, the CUE album credit, and the library entry for the same audio file. It can also read a credit from names in the form `Artist.-.[Album]` when tags are unavailable. Playing a full-length entry from Songs gives the playback bar the credit already available in the list, avoiding a brief “Unknown Artist” label.
-- **Previous and Next.** Skip tracks removed from the library and continue to playable tracks on adjacent discs.
-- **Source link.** The mod manager can open the plugin’s GitHub repository.
+- **Salt Player 1.20.0.** Update to Workshop API dev25 and Compose Multiplatform 1.13.0. Use SaltUI 3.1.0 supplied by the player and adapt the Songs, Artist Songs, Album Details, playback queue, and cover notification bindings.
+- **Manage tracks and diagnostics.** Use SaltUI text and buttons, with the player's accent color.
+- **Album CUE recognition diagnostics.** In Manage Tracks, check which CUE each audio file matched, track counts, and why tracks could not be found or displayed. Restore hidden and removed tracks for the album or copy the diagnostic summary.
+- **CUE context menu.** Use SaltUI's popup menu with keyboard navigation for hiding and removing CUE tracks.
+- **Playback appearance.** Read the player's theme through SaltUI and initialize the playback state through the public Workshop API.
+- **Playback bar artist.** Fix the return of “Unknown Artist” on full-length CUE sources with available artist credits after the host upgrade.
+- **Album playback scope.** Playback started from Album Details stays within the album in both sequential and shuffle modes. List loop returns to the first track after the album’s last track.
+- **Songs playback scope.** Starting from Songs rebuilds the queue from the Songs list. Both sequential playback and shuffle can then reach tracks from other albums.
+- **Regression checks.** Verify artist fallback and label updates for full-length tracks, album loop from the last track to the first, and queue changes between Album Details and Songs.
 
 [Version history](CHANGELOG_EN.md)
 
@@ -35,7 +38,7 @@ A CD rip can be stored as one audio file, with its track titles and start positi
 
 ## Installation and use
 
-1. Import the `.spmod` file in Salt Player's mod manager and enable the plugin.
+1. Download the `.spmod` file from the [releases page](https://github.com/tigerJX95/CUE-for-Salt-Player/releases), import it in Salt Player's mod manager, and enable the plugin.
 2. Grant the requested shortcut, library read, and method and UI hook permissions.
 3. Add the album audio to the library. Place the external `.cue` next to the audio or in the parent album folder using the layout below. For embedded CUE data, add the FLAC file containing it.
 4. Open the album and select a CUE track in Album Details. You can also search by track title and play it from Songs.
@@ -52,9 +55,9 @@ Select Random using Salt Player’s playback-mode control. Each playable CUE tra
 
 The candidate list is prepared in the background and reported under playback/queue diagnostics. Salt Player handles skipping while candidates are unavailable or the host integration is incompatible. The native queue still displays audio files.
 
-When playback starts from the main Songs page, sequential playback and list loop use the displayed list order, including the active sort and search results. Regular songs, visible full-length entries, and individual CUE tracks each retain their position in the list. Selecting a full-length entry plays the entire file.
+Starting from the main Songs page uses the Songs library queue. Sequential playback and list loop follow the current sort and search results. Shuffle draws from that queue. Regular songs, full-length entries, and CUE tracks each retain their position in the list. A full-length entry plays the entire file.
 
-When playback starts from Album Details, CUE tracks follow the album’s disc and track order. The last track on a disc can continue into the first playable track on the next disc. When there is no next CUE disc, playback continues according to Salt Player’s playback mode.
+Starting from Album Details builds a queue for that album. Sequential playback follows disc and track order and stops at the last track. List loop returns to the album’s first track, and shuffle draws only from the album.
 
 ### Filter and restore tracks in the CUE window
 
@@ -119,17 +122,19 @@ You can put separate CUE sheets in `Album/CD1/` and `Album/CD2/`, or put one sha
 
 ## Compatibility
 
-| Platform | Distribution channel | Salt Player version | v0.9.0 verification |
+CUE v1.0.0 requires Salt Player 1.20.0. Users on Salt Player 1.19.3 can continue to use CUE v0.9.0.
+
+Windows Microsoft Store and Linux Steam installations also require Salt Player 1.20.0 from their respective channels.
+
+| Platform | Distribution channel | Salt Player version | v1.0.0 verification |
 | --- | --- | --- | --- |
-| Windows | Microsoft Store | 1.19.3 | Shared CUE desktop test and release-build host regression passed |
-| Windows | Steam | 1.19.3 | Shared CUE desktop test passed |
-| Linux (Ubuntu 26.04.1 LTS) | Steam | 1.19.3 | Shared CUE desktop test passed |
+| Windows | Steam | 1.20.0 | Host archive checks passed |
 
 ## Diagnostics and limitations
 
 - Album Details follows the album grouping in Salt Player. Discs assigned to the same album can be stored in separate folders.
 - Press **Ctrl+Alt+U** to find the current CUE sheet or select an external sheet with **Open CUE file…** (“打开 CUE 文件…”). The CUE window can display sheets that reference several files. Double-click a library-matched track to play it from the start.
-- If tracks are missing in Album Details, check that the audio files are in the library and grouped under the expected album. For external sheets, also check the `FILE` line and file locations. Use Diagnostics or the native interface report in the CUE window for details.
+- If tracks are missing in Album Details, open Manage Tracks → Recognition Diagnostics (“管理分轨 → 识别诊断”) to see which files matched and which tracks can be displayed. The `FILE` line in an external CUE sheet should point to the full-length audio file in the library. The CUE window also offers a native interface report.
 - The native UI integrates through Workshop. Some integration points may need to be updated after a Salt Player upgrade.
 
 ## Build from source
@@ -141,7 +146,7 @@ Use **JDK 25**. The Gradle Wrapper uses **Gradle 9.8.0**. Run the appropriate co
 | Windows | `build.cmd` |
 | Linux | `bash gradlew clean test plugin` |
 
-The `.spmod` file is generated in `build/libs/CUE_for_Salt_Player_v0.9.0.spmod`.
+The `.spmod` file is generated in `build/libs/CUE_for_Salt_Player_v1.0.0.spmod`.
 
 Licensed under the [MIT License](../LICENSE).
 

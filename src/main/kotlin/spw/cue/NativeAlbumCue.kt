@@ -23,7 +23,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -201,10 +200,13 @@ internal class NativeAlbumCue(
         revision: Long, sequence: CueAlbumSequence?, context: List<AlbumHookTarget.Track>
     ) {
         try {
-            val playAt = playbackFor(track, sequence, context)
             target.appendCue(scope, track.id) {
                 if (active()) {
-                    AlbumCueRows(track.id, hidden, playAt, active, report, currentTrack, revision, multiDiscSeeking, resolvedCue)
+                    AlbumCueRows(track.id, hidden, active, report, currentTrack, revision, multiDiscSeeking, resolvedCue,
+                        playForAlbum = { cue ->
+                            playbackFor(track, sequence?.takeIf { it.hasDisc(track.id) }
+                                ?: albumSequence(context, mapOf(track.id to cue)), context)
+                        })
                 }
             }
         } catch (error: Exception) {
@@ -233,17 +235,10 @@ internal class NativeAlbumCue(
             val audio = cue.tracks.firstOrNull()?.audio ?: return@map null
             if (cue.durationMs <= 0 || cue.tracks.any { it.audio != audio }) return@map null
             CueAlbumSequence.Disc(track.id, audio, cue) { position, switchSource ->
-                playback.playAt(track, position, switchSource, tracks)
+                playback.playAt(track, position, switchSource, tracks, replaceQueue = true)
             }
         }
-        return if (discs.zipWithNext().any { (left, right) -> left != null && right != null }) {
-            val byId = tracks.associateBy { it.id }
-            CueAlbumSequence(discs, { from, to, position ->
-                playback.playAt(byId.getValue(to.id), position, switchSource = true, context = tracks, afterDisc = from)
-            }, active)
-        } else {
-            null
-        }
+        return if (discs.any { it != null }) CueAlbumSequence(discs, active = active) else null
     }
 
     private fun playbackFor(
@@ -256,7 +251,7 @@ internal class NativeAlbumCue(
                 sequence.select(track.id, position, switchSource)
             } else {
                 CueAlbumSequence.clear()
-                playback.playAt(track, position, switchSource, context)
+                playback.playAt(track, position, switchSource, context, replaceQueue = true)
             }
         }
     }
@@ -266,10 +261,11 @@ internal class NativeAlbumCue(
     ): Boolean {
         if (!active()) return false
         return try {
-            val playAt = playbackFor(track)
             target.appendCue(scope, match.trackId) {
                 if (active()) {
-                    AlbumCueRows(match.trackId, hidden, playAt, active, report, currentTrack, match.revision) { album, cover ->
+                    AlbumCueRows(match.trackId, hidden, active, report, currentTrack, match.revision,
+                        playForAlbum = { cue -> playbackFor(track, albumSequence(listOf(track), mapOf(track.id to cue))) }
+                    ) { album, cover ->
                         if (refresh.revision(listOf(match.trackId)) != match.revision) return@AlbumCueRows
                         if (album != null && album.tracks.isNotEmpty()) {
                             matchedAlbum = match to album
@@ -340,9 +336,10 @@ private fun AlbumCueAction(
 
 @Composable
 private fun AlbumCueRows(
-    trackId: String, wholeTrackHidden: Boolean, playAt: ((Long, Boolean) -> Unit)?, active: () -> Boolean,
+    trackId: String, wholeTrackHidden: Boolean, active: () -> Boolean,
     report: (String) -> Unit, currentTrack: @Composable () -> CueTrack?, revision: Long, sharedSeeking: MutableState<Boolean>? = null,
-    resolvedCue: AlbumCue? = null, onMatch: ((AlbumCue?, ImageBitmap?) -> Unit)? = null
+    resolvedCue: AlbumCue? = null, playForAlbum: (AlbumCue) -> ((Long, Boolean) -> Unit)?,
+    onMatch: ((AlbumCue?, ImageBitmap?) -> Unit)? = null
 ) {
     var cue by remember(trackId, revision, resolvedCue) { mutableStateOf(resolvedCue) }
     LaunchedEffect(trackId, revision, resolvedCue) {
@@ -367,11 +364,12 @@ private fun AlbumCueRows(
             report("查找 CUE 失败：${if (error is IllegalStateException) error.message else error.javaClass.simpleName}")
         }
     }
-    val album = cue?.let(CueRemoval::visibleAlbum) ?: return
+    val loaded = cue ?: return
+    val album = CueRemoval.visibleAlbum(loaded)
     if (album.tracks.isEmpty()) return
     SideEffect { report("已提交至原生布局 · ${album.tracks.size} 轨") }
     val seeking = sharedSeeking ?: remember(trackId) { mutableStateOf(false) }
-    AlbumCueSection(album, null, wholeTrackHidden, playAt, active, seeking, currentTrack())
+    AlbumCueSection(album, null, wholeTrackHidden, playForAlbum(loaded), active, seeking, currentTrack())
 }
 
 @Composable
@@ -425,7 +423,7 @@ private fun AlbumCueSection(
     if (tracks.isEmpty()) return
     val theme = nativeSongRowTheme()
     val playingIndex = album.indexOfPlayingTrack(playing)
-    val accent = theme.accentColor ?: Color(0xFF42BFF5).value.toLong()
+    val accent = theme.accentColor
     val gap = theme.gap.dp
     val durationWidth = with(LocalDensity.current) { (48.dp.roundToPx() + 2 * gap.roundToPx()).toDp() }
     val durationStyle = theme.detailStyle.copy(fontFeatureSettings = "tnum")

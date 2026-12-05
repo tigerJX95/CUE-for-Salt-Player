@@ -140,21 +140,30 @@ class CueAlbumSequenceTest {
         }
     }
 
-    @Test fun nativeEndTakesTheNextAlbumDiscOnceAndUsesItsCueStart() {
-        val crossDiscRequests = mutableListOf<Triple<String, String, Long>>()
-        val sequence = CueAlbumSequence(listOf(first, second), { from, to, start ->
-            crossDiscRequests += Triple(from.id, to.id, start)
-        }) { active }
-        sequence.select(first.id, first.cue.tracks.last().startMs, false)
+    @Test fun nativeEndTakesTheNextAlbumDiscAndOnlyListLoopReturnsToItsFirstTrack() {
+        CueAlbumSequence(listOf(first, second)) { active }.select(first.id, first.cue.tracks.last().startMs, false)
         playback.item = playback.item?.copy(id = "dragged-cd1")
         assertFalse(CueAlbumSequence.hasNativeSuccessor("Random"))
         assertNull(CueAlbumSequence.advanceAtNativeEnd("RepeatOne"))
         assertTrue(CueAlbumSequence.hasNativeSuccessor("CircleEnd"))
         assertEquals(second.cue.tracks.first(), CueAlbumSequence.advanceAtNativeEnd("CircleEnd"))
-        assertNull(CueAlbumSequence.advanceAtNativeEnd("Circle"))
-        assertEquals(listOf(Triple("cd1", "cd2", 1_000L)), crossDiscRequests)
-        playback.item = playback.item?.copy(id = second.id, path = second.audio.toString())
+        assertFalse(CueAlbumSequence.hasNativeSuccessor("CircleEnd"))
         assertNull(CueAlbumSequence.advanceAtNativeEnd("CircleEnd"))
+        assertTrue(CueAlbumSequence.hasNativeSuccessor("Circle"))
+        assertEquals(first.cue.tracks.first(), CueAlbumSequence.advanceAtNativeEnd("Circle"))
+        assertEquals(listOf(Triple("cd1", 6_000L, true), Triple("cd2", 1_000L, true),
+            Triple("cd1", 0L, true)), requests)
+    }
+
+    @Test fun aSingleDiscLoopsAtTheFirstAvailableCueStart() {
+        val visibility = SongVisibility(temp.root.toPath().resolve("visibility.json"))
+        CueRemoval.bind(visibility)
+        visibility.remove(SongVisibility.key(second.cue.tracks.first()))
+        EventQueue.invokeAndWait {}
+        CueAlbumSequence(listOf(second)) { active }.select(second.id, 7_000, false)
+
+        assertEquals(second.cue.tracks.last(), CueAlbumSequence.advanceAtNativeEnd("Circle"))
+        assertEquals(Triple("cd2", 7_000L, true), requests.last())
     }
 
     private fun start() = CueAlbumSequence(listOf(first, second)) { active }.select(first.id, 0, false)
@@ -173,6 +182,7 @@ class CueAlbumSequenceTest {
 
     private class FakePlayback : WorkshopApi.Playback {
         var item: MediaItem? = null
+        override fun isPlaying() = item != null
         override fun getCurrentMediaItem() = item
         override fun changeExclusive(exclusive: Boolean) = Unit
         override fun pause() = Unit

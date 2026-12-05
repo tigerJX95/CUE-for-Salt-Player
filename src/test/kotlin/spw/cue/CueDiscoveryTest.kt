@@ -57,6 +57,35 @@ class CueDiscoveryTest {
         assertTrue(error.message.orEmpty().contains("16"))
     }
 
+    @Test fun diagnosticScanExplainsUnmatchedFilesWithoutChangingTheWinningCue() {
+        val root = folder()
+        val malformed = Files.createDirectory(root.resolve("malformed")).resolve("image.wav")
+        Files.writeString(malformed.resolveSibling("image.cue"), "invalid cue")
+        val wrongFile = Files.createDirectory(root.resolve("wrong-file")).resolve("image.wav")
+        Files.writeString(wrongFile.resolveSibling("image.cue"), "FILE other.wav WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00")
+        val ambiguous = Files.createDirectory(root.resolve("ambiguous")).resolve("image.wav")
+        for (name in listOf("a.cue", "b.cue")) {
+            Files.writeString(ambiguous.resolveSibling(name), "FILE image.wav WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00")
+        }
+        val missing = root.resolve("missing-directory/image.wav")
+        val shared = Files.createDirectory(root.resolve("CD2")).resolve("image.wav")
+        Files.writeString(shared.resolveSibling("image.cue"), "invalid local cue")
+        val parentCue = cue("set.cue", "CD2/image.wav")
+        val sources = listOf(malformed, wrongFile, ambiguous, missing, shared)
+        val issues = mutableMapOf<Path, CueDiscoveryIssue>()
+
+        val matches = CueDiscovery.findAll(sources, issues = issues) { true }
+
+        assertEquals(CueDiscovery.findAll(sources) { true }, matches)
+        assertEquals(parentCue, matches[shared]?.path)
+        assertEquals(mapOf(
+            malformed to CueDiscoveryIssue.UnreadableCue,
+            wrongFile to CueDiscoveryIssue.NoMatchingTracks,
+            ambiguous to CueDiscoveryIssue.AmbiguousCue,
+            missing to CueDiscoveryIssue.UnavailableDirectory
+        ), issues)
+    }
+
     @Test fun reusesUnchangedExternalCueAcrossLibrarySnapshots() {
         val audio = folder().resolve("album.wav")
         cue("album.cue", "album.wav")

@@ -31,6 +31,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.moriafly.salt.ui.ButtonAppearance
 import java.lang.classfile.Instruction
 import java.lang.classfile.Opcode
 import java.lang.classfile.instruction.ConstantInstruction
@@ -76,7 +77,7 @@ internal class NativeSongLocate private constructor(
         val interaction = remember { MutableInteractionSource() }
         val hovered = interaction.collectIsHoveredAsState().value
         val theme = nativeSongRowTheme()
-        val foreground = theme.titleColor?.let { Color(it.toULong()) } ?: Color(0xffeeeeee)
+        val foreground = Color(theme.titleColor.toULong())
         val background = if (foreground.luminance() > .5f) Color(0xff2d2d2d) else Color(0xffeeeeee)
         val label = "定位当前播放歌曲"
         Row(modifier, verticalAlignment = Alignment.CenterVertically) {
@@ -121,7 +122,13 @@ internal class NativeSongLocate private constructor(
             }
             val getLazy = getState.returnType.methods.single { it.isLazyStateGetter() }
             val nativeButton = HostCatalog.tracedMethods("GoToNowPlaying (GoToNowPlaying.kt:").single()
-            val iconGetter = HostCatalog.calls(nativeButton).single {
+            val buttonBody = nativeButton.declaringClass.declaredMethods.single { method ->
+                method.parameterTypes.toList() == listOf(
+                    Modifier::class.java, Function0::class.java, ButtonAppearance::class.java,
+                    Composer::class.java, Int::class.javaPrimitiveType
+                )
+            }
+            val iconGetter = HostCatalog.calls(buttonBody).single {
                 it.opcode() == Opcode.INVOKESTATIC && it.type().stringValue() == "()Lkotlin/jvm/functions/Function2;"
             }.let(HostCatalog::resolve)
             @Suppress("UNCHECKED_CAST")

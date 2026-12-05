@@ -563,7 +563,10 @@ internal class NativeSongCue(
                     val credit = displayed?.playbackRows?.firstOrNull { row -> row.cue == null && row.source.id == it.id }
                     CueSongOrder.startWholeFile(it, credit?.wholeArtist, active)
                 }
-            } else null
+            } else {
+                CueAlbumSequence.clear()
+                null
+            }
             if (call.args.getOrNull(2) == true) return
             val visible = orderedStartGroups(displayed)
             if (visible == null) {
@@ -581,7 +584,7 @@ internal class NativeSongCue(
             }
             mode?.let(target.playback::changeMode)
             beginOrderedPlayback(visible, index)
-            call.setResult(Unit)
+            call.setResult(if (mode == null) Unit else null)
         } catch (error: Exception) {
             diagnostics.failed("歌曲页顺序点播", error)
         } catch (error: LinkageError) {
@@ -886,7 +889,7 @@ internal class NativeSongCue(
         if (cached != null && refreshedPaths.isEmpty()) return cached
         parsedCues.invalidateFolders(refreshedPaths.mapNotNullTo(mutableSetOf()) { it.parent })
         val cues = if (cached == null) {
-            CueDiscovery.findAll(catalogue.all.map(CueSongSource::audio), parsedCues, active)
+            CueDiscovery.findAll(catalogue.all.map(CueSongSource::audio), parsedCues, active = active)
         } else {
             CueDiscovery.refreshMatches(cached.cues, refreshedPaths, active)
         }
@@ -1298,7 +1301,7 @@ internal class NativeSongCue(
         val scope = rememberCoroutineScope()
         val hostTheme = nativeSongRowTheme()
         val playing = song.track.matchesPlaybackTrack(currentTrack())
-        val accent = hostTheme.accentColor ?: Color(0xFF42BFF5).value.toLong()
+        val accent = hostTheme.accentColor
         val theme = if (playing) hostTheme.copy(titleColor = accent, detailColor = accent) else hostTheme
         val gap = theme.gap.dp
         val canSelect = selection != null && selectionState != null
@@ -1306,7 +1309,7 @@ internal class NativeSongCue(
         val checked = song.key in selectedKeys
         val hoverSource = remember(song.key) { MutableInteractionSource() }
         val hovered by hoverSource.collectIsHoveredAsState()
-        val selectionColor = theme.accentColor?.let { Color(it.toULong()) } ?: Color(0xFF42BFF5)
+        val selectionColor = Color(accent.toULong())
         val play: () -> Unit = {
             if (active() && !seeking) {
                 seeking = true
@@ -1319,10 +1322,8 @@ internal class NativeSongCue(
                                     val index = groups.playbackRows.indexOfFirst { it.cue === song.track }
                                     val fromSongs = !groups.artistPage && index >= 0
                                     if (fromSongs) {
-                                        val ordered = CueSongOrder.isOrdered(target.playback.playbackMode())
                                         CueAlbumSequence.clear()
-                                        CueSongOrder.start(groups.playbackRows, index, active, replaceQueue = ordered,
-                                            switchSource = ordered || change, play = playVisibleSong(groups))
+                                        CueSongOrder.start(groups.playbackRows, index, active, play = playVisibleSong(groups))
                                     } else {
                                         CueAlbumSequence.clear()
                                         CueSongOrder.clear()

@@ -66,6 +66,16 @@ internal object HostCatalog {
         accessors(media.getConstructor(*Array(6) { String::class.java })).last()
     }
 
+    fun trackListBuilder(list: Method): Method =
+        checkNotNull(list.declaringClass.declaredMethods.singleOrNull { method ->
+            val parameters = method.parameterTypes
+            Modifier.isPrivate(method.modifiers) && Modifier.isStatic(method.modifiers) &&
+                method.returnType == Unit::class.java && parameters.size == 17 &&
+                parameters[0] == List::class.java && parameters[1] == Boolean::class.javaPrimitiveType &&
+                parameters[2] == list.parameterTypes[6] && parameters[3] == Function2::class.java &&
+                parameters[10].name == "com.moriafly.salt.ui.popup.PopupState" && parameters.last().isInterface
+        }) { "无法确认曲目列表构建器" }
+
     fun stickyHeader(): Method {
         val owner = owner("TrackLazyColumn (TrackLazyColumn.kt:")
         return owner.declaredMethods.single { method ->

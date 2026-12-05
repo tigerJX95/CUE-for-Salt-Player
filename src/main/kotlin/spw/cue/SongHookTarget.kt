@@ -63,10 +63,12 @@ internal class SongHookTarget private constructor(
     fun orderedStartCallbacks(): List<Method> {
         val callbacks = nativeList.declaringClass.declaredMethods.filter { method ->
             val types = method.parameterTypes
-            val startsPlayback = types.contentEquals(arrayOf(List::class.java, HostCatalog.track, Boolean::class.javaPrimitiveType)) ||
-                types.size == 2 && types[0] == List::class.java && types[1].isEnum &&
-                types[1].enumConstants.map { (it as Enum<*>).name }.toSet() == setOf("Circle", "CircleEnd", "RepeatOne", "Random")
-            startsPlayback && method.returnType == Unit::class.java && Modifier.isStatic(method.modifiers) &&
+            val playsTrack = method.returnType == Unit::class.java &&
+                types.contentEquals(arrayOf(List::class.java, HostCatalog.track, Boolean::class.javaPrimitiveType))
+            val startsQueue = method.returnType == Void.TYPE && types.size == 2 && types[0] == List::class.java &&
+                types[1].isEnum && types[1].enumConstants.map { (it as Enum<*>).name }.toSet() ==
+                setOf("Circle", "CircleEnd", "RepeatOne", "Random")
+            (playsTrack || startsQueue) && Modifier.isStatic(method.modifiers) &&
                 HostCatalog.calls(method).any {
                     it.owner().asInternalName() == "com/xuncorp/voxzen/service/PlaybackController" &&
                         it.name().stringValue() == "setPlaybackQueue" &&
@@ -226,13 +228,7 @@ internal class SongHookTarget private constructor(
             val groupTracks = groupClass.declaredFields.single { !Modifier.isStatic(it.modifiers) && it.type == listType }
             check(groupKey.trySetAccessible() && groupTracks.trySetAccessible()) { "无法读取歌曲分组" }
 
-            val builder = nativeList.declaringClass.declaredMethods.single { method ->
-                val types = method.parameterTypes
-                Modifier.isPrivate(method.modifiers) && Modifier.isStatic(method.modifiers) &&
-                    method.returnType == Unit::class.java && types.size == 16 && types[0] == listType &&
-                    types[1] == bool && types[2] == nativeList.parameterTypes[6] &&
-                    types[3] == Function2::class.java && types.last().isInterface
-            }
+            val builder = HostCatalog.trackListBuilder(nativeList)
             val batch = builder.parameterTypes.last().methods.single { method ->
                 !Modifier.isStatic(method.modifiers) && method.returnType == Void.TYPE &&
                     method.parameterTypes.toList() == listOf(int, Function1::class.java, Function1::class.java,

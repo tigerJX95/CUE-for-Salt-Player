@@ -5,7 +5,6 @@ import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.hoverable
@@ -30,7 +29,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -54,15 +52,56 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.moriafly.salt.ui.Button
+import com.moriafly.salt.ui.ButtonAppearance
+import com.moriafly.salt.ui.ControlSize
+import com.moriafly.salt.ui.SaltColors
+import com.moriafly.salt.ui.SaltConfigs
+import com.moriafly.salt.ui.SaltDynamicColors
+import com.moriafly.salt.ui.SaltTheme
+import com.moriafly.salt.ui.Text
+
+@Composable
+internal fun ProbeWindowTheme(content: @Composable (ProbeColors) -> Unit) {
+    val host = probeHostTheme()
+    val colors = probeColors(isSystemInDarkTheme(), host)
+    val dark = colors.background.luminance() < .5f
+    val configs = remember(dark) { SaltConfigs.default(isDarkTheme = dark) }
+    val palette = remember(colors, dark) {
+        val defaults = if (dark) SaltColors.defaultDark() else SaltColors.defaultLight()
+        defaults.copy(
+            highlight = colors.accent,
+            onHighlight = colors.onAccent,
+            text = colors.text,
+            subText = colors.secondary,
+            background = colors.background,
+            subBackground = colors.panel,
+            popup = colors.header,
+            stroke = colors.border
+        )
+    }
+    val hostFont = host?.detailStyle?.fontFamily
+    val textStyles = SaltTheme.textStyles
+    SaltTheme(
+        configs = configs,
+        dynamicColors = SaltDynamicColors(light = palette, dark = palette),
+        textStyles = if (hostFont == null) textStyles else textStyles.copy(
+            main = textStyles.main.copy(fontFamily = hostFont),
+            sub = textStyles.sub.copy(fontFamily = hostFont)
+        )
+    ) {
+        content(colors)
+    }
+}
 
 @Composable
 internal fun ProbeWindowContent(
+    colors: ProbeColors,
     playingTrack: CueTrack?,
     version: String,
     source: String?,
@@ -75,6 +114,7 @@ internal fun ProbeWindowContent(
     report: String,
     showingApi: Boolean,
     managedAlbumIds: List<String>?,
+    showCueSongs: Boolean,
     onDiscover: () -> Unit,
     onOpen: () -> Unit,
     onSelect: (Int) -> Unit,
@@ -85,13 +125,17 @@ internal fun ProbeWindowContent(
     onRefreshReport: () -> Unit,
     onDiagnoseSongs: () -> Unit,
     onMountSongs: () -> Unit,
+    onCopyRecognition: (String) -> Boolean,
     visibility: SongVisibilityRecords,
     onRestoreHiddenSongs: (Set<String>?) -> Unit,
     onSeek: () -> Unit
 ) {
-    val colors = probeColors(isSystemInDarkTheme(), probeHostTheme())
     val tracks = result?.sheet?.tracks.orEmpty()
     val managingAlbum = managedAlbumIds != null
+    val recognition = if (diagnostics && !showingApi) remember(result?.albumRecognition, visibility, showCueSongs) {
+        result?.albumRecognition?.let { describeAlbumCueRecognition(it, visibility, showCueSongs) }
+    } else null
+    var copyStatus by remember(recognition?.text) { mutableStateOf("") }
     val viewKey = managedAlbumIds ?: result
     var query by remember(viewKey) { mutableStateOf("") }
     var filter by remember(viewKey) { mutableStateOf(CueTrackStatusFilter.All) }
@@ -123,29 +167,43 @@ internal fun ProbeWindowContent(
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                ProbeText(if (diagnostics) "诊断" else "CUE 分轨", colors.text, 24, weight = FontWeight.SemiBold)
+                ProbeText(if (diagnostics && managingAlbum && !showingApi) "识别诊断"
+                    else if (diagnostics) "诊断" else "CUE 分轨", colors.text, 24, weight = FontWeight.SemiBold)
                 ProbeText(
                     if (diagnostics) "CUE for Salt Player · v$version"
                     else result?.sheet?.title ?: source ?: "CUE for Salt Player · v$version",
                     colors.secondary, 13, lines = 1
                 )
             }
-            ProbeAction(if (diagnostics) "返回分轨" else "诊断", colors, onClick = onToggleDiagnostics)
+            ProbeAction(if (diagnostics) "返回分轨" else if (managingAlbum) "识别诊断" else "诊断",
+                onClick = onToggleDiagnostics)
         }
 
         if (diagnostics) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ProbeAction(
                     if (showingApi) "CUE 诊断" else "原生接口报告",
-                    colors, onClick = onShowApi
+                    onClick = onShowApi
                 )
-                if (showingApi) ProbeAction("重新注册专辑页", colors, onClick = onRetry)
+                if (showingApi) ProbeAction("重新注册专辑页", onClick = onRetry)
+                if (recognition != null) {
+                    ProbeAction("重新识别 CUE", enabled = !busy, onClick = onDiscover)
+                    ProbeAction("复制诊断摘要", enabled = !busy) {
+                        copyStatus = if (onCopyRecognition(recognition.text)) "已复制" else "复制失败"
+                    }
+                    if (copyStatus.isNotEmpty()) ProbeText(copyStatus, colors.secondary, 12)
+                }
+            }
+            if (recognition != null && recognition.recoveryKeys.isNotEmpty()) {
+                ProbeAction("恢复本专辑（${recognition.recoveryKeys.size}）", enabled = !busy) {
+                    onRestoreHiddenSongs(recognition.recoveryKeys)
+                }
             }
             if (showingApi) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ProbeAction("开始歌曲页诊断", colors, onClick = onDiagnoseSongs)
-                    ProbeAction("本次试挂载分轨", colors, onClick = onMountSongs)
-                    ProbeAction("刷新报告", colors, onClick = onRefreshReport)
+                    ProbeAction("开始歌曲页诊断", onClick = onDiagnoseSongs)
+                    ProbeAction("本次试挂载分轨", onClick = onMountSongs)
+                    ProbeAction("刷新报告", onClick = onRefreshReport)
                 }
             }
             key(showingApi) {
@@ -154,7 +212,12 @@ internal fun ProbeWindowContent(
                     SelectionContainer(
                         Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 16.dp, top = 12.dp, end = 20.dp, bottom = 12.dp)
                     ) {
-                        ProbeText(report.ifBlank { status }, colors.text, 13, lines = Int.MAX_VALUE)
+                        val content = when {
+                            recognition == null -> report.ifBlank { status }
+                            busy -> "$status\n\n${recognition.text}"
+                            else -> recognition.text
+                        }
+                        ProbeText(content, colors.text, 13, lines = Int.MAX_VALUE)
                     }
                     VerticalScrollbar(
                         rememberScrollbarAdapter(scroll),
@@ -169,8 +232,8 @@ internal fun ProbeWindowContent(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 ProbeAction(if (managingAlbum) "重新识别 CUE" else "查找当前 CUE",
-                    colors, enabled = !busy, onClick = onDiscover)
-                ProbeAction("打开 CUE 文件…", colors, enabled = !busy, onClick = onOpen)
+                    enabled = !busy, onClick = onDiscover)
+                ProbeAction("打开 CUE 文件…", enabled = !busy, onClick = onOpen)
                 ProbeText(
                     if (result?.sheet?.title != null) source.orEmpty() else "",
                     colors.secondary, 12, Modifier.weight(1f).padding(start = 4.dp),
@@ -183,7 +246,7 @@ internal fun ProbeWindowContent(
                     verticalAlignment = Alignment.CenterVertically) {
                     BasicTextField(
                         value = query, onValueChange = { query = it }, enabled = !busy, singleLine = true,
-                        textStyle = TextStyle(color = colors.text, fontSize = 14.sp),
+                        textStyle = SaltTheme.textStyles.main.copy(color = colors.text, fontSize = 14.sp),
                         cursorBrush = SolidColor(colors.accent),
                         modifier = Modifier.weight(1f).clip(panelShape).background(colors.panel)
                             .border(1.dp, colors.border, panelShape).padding(horizontal = 12.dp, vertical = 9.dp)
@@ -195,7 +258,7 @@ internal fun ProbeWindowContent(
                             }
                         }
                     )
-                    if (query.isNotEmpty()) ProbeAction("清除", colors, enabled = !busy) { query = "" }
+                    if (query.isNotEmpty()) ProbeAction("清除", enabled = !busy) { query = "" }
                     ProbeText("${filteredTracks.size} / ${tracks.size} 轨", colors.secondary, 12)
                 }
             }
@@ -203,10 +266,10 @@ internal fun ProbeWindowContent(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     CueTrackStatusFilter.entries.forEach { option ->
-                        ProbeAction(option.label, colors, enabled = !busy, primary = filter == option) { filter = option }
+                        ProbeAction(option.label, enabled = !busy, primary = filter == option) { filter = option }
                     }
                     Box(Modifier.weight(1f))
-                    ProbeAction("定位播放", colors, enabled = !busy && playingIndex >= 0) {
+                    ProbeAction("定位播放", enabled = !busy && playingIndex >= 0) {
                         query = ""
                         filter = CueTrackStatusFilter.All
                         locateTarget = playingIndex
@@ -216,10 +279,10 @@ internal fun ProbeWindowContent(
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    ProbeAction("全选结果", colors, enabled = !busy && filteredTracks.isNotEmpty()) {
+                    ProbeAction("全选结果", enabled = !busy && filteredTracks.isNotEmpty()) {
                         checkedKeys = filteredTracks.mapTo(linkedSetOf()) { trackKeys[it.index] }
                     }
-                    ProbeAction("清除勾选", colors, enabled = !busy && checkedKeys.isNotEmpty()) { checkedKeys = emptySet() }
+                    ProbeAction("清除勾选", enabled = !busy && checkedKeys.isNotEmpty()) { checkedKeys = emptySet() }
                     ProbeText("已勾选 ${checkedKeys.size} 轨 · 点击左侧方框可多选", colors.secondary, 13)
                 }
             }
@@ -227,20 +290,20 @@ internal fun ProbeWindowContent(
                 val albumKeys = trackKeys.filterTo(mutableSetOf()) { visibility.label(it) != null }
                 val recovery = cueRecoveryPlan(checkedKeys, filteredTracks, trackKeys, visibility)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ProbeAction("恢复勾选分轨（${recovery.checked.size}）", colors, enabled = !busy && recovery.checked.isNotEmpty()) {
+                    ProbeAction("恢复勾选分轨（${recovery.checked.size}）", enabled = !busy && recovery.checked.isNotEmpty()) {
                         onRestoreHiddenSongs(recovery.checked)
                         checkedKeys = emptySet()
                     }
-                    ProbeAction("恢复当前结果（${recovery.visible.size}）", colors, enabled = !busy && recovery.visible.isNotEmpty()) {
+                    ProbeAction("恢复当前结果（${recovery.visible.size}）", enabled = !busy && recovery.visible.isNotEmpty()) {
                         onRestoreHiddenSongs(recovery.visible)
                         checkedKeys = emptySet()
                     }
                     if (managingAlbum) {
-                        ProbeAction("恢复本专辑", colors, enabled = !busy && albumKeys.isNotEmpty()) {
+                        ProbeAction("恢复本专辑", enabled = !busy && albumKeys.isNotEmpty()) {
                             onRestoreHiddenSongs(albumKeys)
                         }
                     }
-                    ProbeAction("全部恢复", colors, enabled = !busy) { onRestoreHiddenSongs(null) }
+                    ProbeAction("全部恢复", enabled = !busy) { onRestoreHiddenSongs(null) }
                 }
             }
 
@@ -317,7 +380,7 @@ internal fun ProbeWindowContent(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             ProbeText(status, colors.secondary, 13, Modifier.weight(1f).padding(end = 12.dp), lines = 2)
             if (!diagnostics) {
-                ProbeAction(playLabel ?: "播放分轨", colors, enabled = playLabel != null && selectedVisible, primary = true, onClick = onSeek)
+                ProbeAction(playLabel ?: "播放分轨", enabled = playLabel != null && selectedVisible, primary = true, onClick = onSeek)
             }
         }
     }
@@ -390,35 +453,17 @@ private fun TrackDurationCell(text: String, color: Color) {
 @Composable
 private fun ProbeAction(
     title: String,
-    colors: ProbeColors,
     enabled: Boolean = true,
     primary: Boolean = false,
     onClick: () -> Unit
 ) {
-    val shape = RoundedCornerShape(22.dp)
-    val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    val background = when {
-        primary && enabled -> colors.accent
-        hovered && enabled -> colors.hover
-        else -> colors.header
-    }
-    Box(
-        Modifier.clip(shape)
-            .background(background)
-            .border(1.dp, if (primary && enabled) Color.Transparent else colors.border, shape)
-            .hoverable(interaction, enabled = enabled)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .heightIn(min = 34.dp).padding(horizontal = 14.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        val foreground = when {
-            !enabled -> colors.disabled
-            primary -> colors.onAccent
-            else -> colors.text
-        }
-        ProbeText(title, foreground, 13, lines = 1, weight = FontWeight.Medium)
-    }
+    Button(
+        onClick = onClick,
+        text = title,
+        enabled = enabled,
+        appearance = if (primary) ButtonAppearance.Filled else ButtonAppearance.Subtle,
+        size = ControlSize.Small
+    )
 }
 
 @Composable
@@ -431,13 +476,16 @@ private fun ProbeText(
     weight: FontWeight = FontWeight.Normal,
     alignment: TextAlign = TextAlign.Start
 ) {
-    BasicText(
-        text, modifier,
-        style = TextStyle(
-            color = color, fontSize = size.sp, lineHeight = (size + 5).sp, fontWeight = weight,
-            fontFamily = probeHostTheme()?.detailStyle?.fontFamily, textAlign = alignment
-        ),
-        maxLines = lines, overflow = TextOverflow.Ellipsis
+    Text(
+        text = text,
+        modifier = modifier,
+        color = color,
+        fontSize = size.sp,
+        lineHeight = (size + 5).sp,
+        fontWeight = weight,
+        textAlign = alignment,
+        maxLines = lines,
+        overflow = TextOverflow.Ellipsis
     )
 }
 
@@ -454,13 +502,12 @@ internal data class ProbeColors(
     val accent: Color,
     val onAccent: Color,
     val text: Color,
-    val secondary: Color,
-    val disabled: Color
+    val secondary: Color
 )
 
 internal fun probeColors(systemDark: Boolean, host: SongRowTheme?): ProbeColors {
     val hostText = displayColor(host?.titleColor)
-    val dark = hostText?.let { it.luminance() > .5f } ?: systemDark
+    val dark = host?.isDark ?: systemDark
     val background = if (dark) Color(0xFF191A1C) else Color(0xFFF6F7F9)
     val panel = if (dark) Color(0xFF222326) else Color.White
     val text = hostText ?: if (dark) Color(0xFFF0F2F4) else Color(0xFF20252B)
@@ -475,8 +522,7 @@ internal fun probeColors(systemDark: Boolean, host: SongRowTheme?): ProbeColors 
         accent = accent,
         onAccent = if (accent.luminance() > .20f) Color(0xFF101316) else Color.White,
         text = text,
-        secondary = displayColor(host?.detailColor) ?: if (dark) Color(0xFFBAC1C9) else Color(0xFF52606C),
-        disabled = text.copy(alpha = .48f).compositeOver(panel)
+        secondary = displayColor(host?.detailColor) ?: if (dark) Color(0xFFBAC1C9) else Color(0xFF52606C)
     )
 }
 

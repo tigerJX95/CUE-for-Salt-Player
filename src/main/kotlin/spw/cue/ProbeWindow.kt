@@ -11,6 +11,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import java.awt.Dimension
 import java.awt.FileDialog
+import java.awt.Toolkit
+import java.awt.datatransfer.StringSelection
 import java.nio.file.Path
 import java.util.concurrent.ExecutionException
 import javax.swing.JFileChooser
@@ -32,6 +34,7 @@ internal class ProbeWindow(
     private val restoreHiddenSongs: (Set<String>?) -> Unit,
     private val refreshAlbum: (List<String>) -> Unit,
     private val currentTrack: @Composable () -> CueTrack?,
+    private val showCueSongs: () -> Boolean,
     private val canReadLibrary: () -> Boolean,
     private val active: () -> Boolean,
     private val refreshVisibility: () -> Unit = {}
@@ -65,57 +68,67 @@ internal class ProbeWindow(
                     }
                 }
                 val playing = currentTrack()
-                ProbeWindowContent(
-                    playingTrack = playing,
-                    version = version,
-                    source = result?.let { data ->
-                        cuePath?.fileName?.toString()
-                            ?: "当前专辑 · ${data.matches.size} 个音频文件"
-                    },
-                    result = result,
-                    selectedRow = selectedRow,
-                    status = status,
-                    busy = worker != null,
-                    playLabel = selectedPlaybackLabel(playing),
-                    diagnostics = showingDiagnostics,
-                    report = apiReport ?: listOf(report, seekReport).filter(String::isNotBlank).joinToString("\n\n"),
-                    showingApi = apiReport != null,
-                    managedAlbumIds = albumIds,
-                    onDiscover = if (albumIds == null) ::discoverCurrent else ::refreshManagedAlbum,
-                    onOpen = ::chooseFile,
-                    onSelect = { selectedRow = it },
-                    onPlay = { index ->
-                        selectedRow = index
-                        seekSelected(playing)
-                    },
-                    onToggleDiagnostics = {
-                        showingDiagnostics = !showingDiagnostics
-                        apiReport = null
-                    },
-                    onShowApi = { apiReport = if (apiReport == null) nativeReport() else null },
-                    onRetry = {
-                        if (active()) {
-                            retryAlbumHook()
-                            apiReport = nativeReport()
-                        }
-                    },
-                    onRefreshReport = { apiReport = nativeReport() },
-                    onDiagnoseSongs = {
-                        diagnoseSongs {
-                            SwingUtilities.invokeLater {
-                                if (active() && isDisplayable && apiReport != null) apiReport = nativeReport()
+                ProbeWindowTheme { colors ->
+                    ProbeWindowContent(
+                        colors = colors,
+                        playingTrack = playing,
+                        version = version,
+                        source = result?.let { data ->
+                            cuePath?.fileName?.toString()
+                                ?: "当前专辑 · ${data.albumRecognition?.size ?: data.matches.size} 个音频文件"
+                        },
+                        result = result,
+                        selectedRow = selectedRow,
+                        status = status,
+                        busy = worker != null,
+                        playLabel = selectedPlaybackLabel(playing),
+                        diagnostics = showingDiagnostics,
+                        report = apiReport ?: listOf(report, seekReport).filter(String::isNotBlank).joinToString("\n\n"),
+                        showingApi = apiReport != null,
+                        managedAlbumIds = albumIds,
+                        showCueSongs = showCueSongs(),
+                        onDiscover = if (albumIds == null) ::discoverCurrent else ::refreshManagedAlbum,
+                        onOpen = ::chooseFile,
+                        onSelect = { selectedRow = it },
+                        onPlay = { index ->
+                            selectedRow = index
+                            seekSelected(playing)
+                        },
+                        onToggleDiagnostics = {
+                            showingDiagnostics = !showingDiagnostics
+                            apiReport = null
+                        },
+                        onShowApi = { apiReport = if (apiReport == null) nativeReport() else null },
+                        onRetry = {
+                            if (active()) {
+                                retryAlbumHook()
+                                apiReport = nativeReport()
                             }
-                        }
-                        apiReport = nativeReport()
-                    },
-                    onMountSongs = {
-                        mountSongs()
-                        apiReport = nativeReport()
-                    },
-                    visibility = visibility()?.collectAsState()?.value ?: SongVisibilityRecords(),
-                    onRestoreHiddenSongs = restoreHiddenSongs,
-                    onSeek = { seekSelected(playing) }
-                )
+                        },
+                        onRefreshReport = { apiReport = nativeReport() },
+                        onDiagnoseSongs = {
+                            diagnoseSongs {
+                                SwingUtilities.invokeLater {
+                                    if (active() && isDisplayable && apiReport != null) apiReport = nativeReport()
+                                }
+                            }
+                            apiReport = nativeReport()
+                        },
+                        onMountSongs = {
+                            mountSongs()
+                            apiReport = nativeReport()
+                        },
+                        onCopyRecognition = { summary ->
+                            runCatching {
+                                val text = "CUE for Salt Player · v$version\n椒盐 $host\n\n$summary"
+                                Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null)
+                            }.isSuccess
+                        },
+                        visibility = visibility()?.collectAsState()?.value ?: SongVisibilityRecords(),
+                        onRestoreHiddenSongs = restoreHiddenSongs,
+                        onSeek = { seekSelected(playing) }
+                    )
+                }
             }
         }
         contentPane.add(panel)
@@ -177,8 +190,8 @@ internal class ProbeWindow(
         val previousTrack = if (reload) result?.sheet?.tracks?.getOrNull(selectedRow) else null
         if (reload) status = loading else clearResult(loading)
         runTask({ LibraryProbe.inspectAlbum(ids, active) }, clearOnFailure = true) { inspected ->
-            if (inspected.sheet.tracks.isEmpty()) clearResult("当前专辑没有匹配的 CUE 分轨。")
-            else showResult(null, inspected, "已读取专辑", previousTrack)
+            showResult(null, inspected, "已读取专辑", previousTrack)
+            if (inspected.sheet.tracks.isEmpty()) status = "当前专辑没有匹配的 CUE 分轨，可在「识别诊断」查看原因。"
         }
     }
 

@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import spw.cue.HostMiniPlayerText.Role
+import com.moriafly.salt.ui.SaltTheme
 import com.xuncorp.spw.workshop.api.UnstableSpwWorkshopApi
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import com.xuncorp.spw.workshop.api.hook.UiHookCall
@@ -67,7 +68,7 @@ internal class NativeMiniPlayerCue(
     @Volatile private var playbackStatus = "跟踪当前分轨"
 
     init {
-        PlaybackProbe.playing = null
+        PlaybackProbe.readInitialPlaying()
         try {
             shuffle = NativeCueShuffle(host, active, removed) { message -> shuffleStatus = message; publishStatus() }
             shuffleStatus = "已连接宿主播放模式"
@@ -123,7 +124,7 @@ internal class NativeMiniPlayerCue(
                 row.render.parameterTypes.takeWhile { it != Composer::class.java }.map { it.name }, 50
             ) { call -> renderAlbumRow(call, row) }
         }
-        albumAccentStatus = if (nativeRowPaletteAvailable()) "已绑定原生配色" else "使用原生配色"
+        albumAccentStatus = "使用宿主 SaltUI 配色"
         status("跟踪当前分轨")
         scope.launch {
             combine(host.current, cueRevision, CueSongOrder.wholeSourceId) { item, _, _ -> item }.collectLatest { item ->
@@ -379,7 +380,7 @@ internal class NativeMiniPlayerCue(
 
         val (track, window, position) = progress
         val radius = (seekbar.cornerRadius.invoke(seekbar.geometry.current) as Float).coerceAtLeast(0f)
-        val color = Color(seekbar.color(currentComposer).toULong())
+        val color = SaltTheme.colors.text
         key(match.item, track) {
             CueMiniSeekbar(modifier, window, position, color, radius, seekbar.padding) { fraction ->
                 seekWithinCue(match, track, window, fraction)
@@ -563,20 +564,14 @@ internal class NativeMiniPlayerCue(
     }
 }
 
-private val miniCoverEntry by lazy {
-    HostCatalog.owner("MiniPlayerCoverItem (MiniPlayerCoverItem.kt:").declaredMethods.single {
-        val types = it.parameterTypes
-        JvmModifier.isStatic(it.modifiers) && JvmModifier.isPublic(it.modifiers) && it.returnType == Void.TYPE &&
-            types.size == 6 && types[0] == Function0::class.java && types[1] == Modifier::class.java &&
-            types[3] == Composer::class.java && types.drop(4).all { it == Int::class.javaPrimitiveType }
-    }
-}
-
 internal class HostCurrentPlayback {
     private val media = HostCatalog.media
-    private val progressType = HostCatalog.type("com.xuncorp.pisces.PiscesMediaController\$Progress")
-    private val mediaConstructor = media.getConstructor(*Array(6) { String::class.java })
-    private val mediaFields = HostCatalog.accessors(mediaConstructor)
+    private val monitor = HostCatalog.type("com.xuncorp.voxzen.service.PlaybackMonitor")
+    private val monitorInstance = monitor.getField("INSTANCE").get(null)
+    private val mediaGetter = monitor.getMethod("getMediaItem")
+    private val progressGetter = monitor.getMethod("getProgress")
+    private val progressType = checkNotNull(progressGetter.flowType()) { "未找到宿主播放进度" }
+    private val mediaFields = HostCatalog.accessors(media.getConstructor(*Array(6) { String::class.java }))
     val path = mediaFields.last()
     val id = mediaFields.first()
     private val progressFields = HostCatalog.accessors(
@@ -584,14 +579,12 @@ internal class HostCurrentPlayback {
     )
     val position = progressFields[0]
     val duration = progressFields[1]
-    private val currentGetter = HostCatalog.calls(miniCoverEntry).filter {
-        it.type().stringValue() == "()Lkotlinx/coroutines/flow/StateFlow;" &&
-            it.opcode() == java.lang.classfile.Opcode.INVOKESTATIC
-    }.map(HostCatalog::resolve).distinct().single { it.flowType() == media }
-    val current = currentGetter.invoke(null) as StateFlow<*>
-    val progress = currentGetter.declaringClass.declaredMethods.single {
-        JvmModifier.isStatic(it.modifiers) && it.flowType() == progressType
-    }.invoke(null) as StateFlow<*>
+    val current = mediaGetter.invoke(monitorInstance) as StateFlow<*>
+    val progress = progressGetter.invoke(monitorInstance) as StateFlow<*>
+
+    init {
+        check(mediaGetter.flowType() == media) { "宿主播放项类型不匹配" }
+    }
 
     fun title(item: Any): String? = mediaFields[1].invoke(item) as? String
 

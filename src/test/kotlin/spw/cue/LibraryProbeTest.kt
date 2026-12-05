@@ -16,6 +16,7 @@ import javax.swing.SwingUtilities
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -267,6 +268,70 @@ class LibraryProbeTest {
         assertEquals(listOf("2", "absent", "1", "bonus"), fake.queriedIds)
     }
 
+    @Test fun albumRecognitionExplainsSharedCueAndRecoversOnlyItsHiddenOrRemovedTracks() {
+        val root = temp.root.toPath()
+        val first = Files.createFile(temp.newFolder("CD1").toPath().resolve("image.wav"))
+        val second = Files.createFile(temp.newFolder("CD2").toPath().resolve("image.wav"))
+        val bonus = Files.createFile(root.resolve("bonus.wav"))
+        val cue = Files.writeString(root.resolve("set.cue"), """
+            FILE "CD1/image.wav" WAVE
+            TRACK 01 AUDIO
+            INDEX 01 00:00:00
+            TRACK 02 AUDIO
+            INDEX 01 00:08:00
+            FILE "CD2/image.wav" WAVE
+            TRACK 03 AUDIO
+            INDEX 01 00:00:00
+            TRACK 04 AUDIO
+            INDEX 01 00:08:00
+        """.trimIndent())
+        val media = listOf(item(first, "first"), item(second, "second").copy(duration = 8_000), item(bonus, "bonus"))
+        WorkshopApi.instance = Host(media.first(), media)
+
+        val inspected = LibraryProbe.inspectAlbum(media.map { it.id }) { true }
+        val sources = checkNotNull(inspected.albumRecognition)
+        val keys = inspected.sheet.tracks.map(SongVisibility::key)
+        val store = SongVisibility(root.resolve("hidden.txt"))
+        store.hide(setOf(keys[0], keys[2]))
+        store.remove(setOf(keys[0], keys[1]))
+        val unrelated = SongVisibility.key(inspected.sheet.tracks.first().copy(audio = root.resolve("elsewhere.wav")))
+        store.remove(unrelated)
+
+        val report = describeAlbumCueRecognition(sources, store.recovery.value, showCueSongs = true)
+        assertEquals(listOf(cue, cue, null), sources.map { it.cue })
+        assertTrue("CD1/image.wav" in report.text && "CD2/image.wav" in report.text)
+        assertTrue("解析 2 轨 · 专辑页 0 轨 · 歌曲页可显示 0 轨" in report.text)
+        assertTrue("仅从歌曲页隐藏 0 轨 · 已移除 2 轨" in report.text)
+        assertTrue("仅从歌曲页隐藏 1 轨 · 已移除 0 轨" in report.text)
+        assertTrue("1 轨起点超出整轨时长" in report.text)
+        assertTrue("请检查 FILE 行" in report.text)
+        assertTrue(root.toString() !in report.text)
+        assertEquals(keys.take(3).toSet(), report.recoveryKeys)
+
+        store.restore(report.recoveryKeys)
+        assertEquals(setOf(unrelated), store.recovery.value.removedFromLibrary)
+        val restored = describeAlbumCueRecognition(sources, store.recovery.value, showCueSongs = true)
+        assertTrue("解析 2 轨 · 专辑页 2 轨 · 歌曲页可显示 2 轨" in restored.text)
+        assertTrue("解析 2 轨 · 专辑页 2 轨 · 歌曲页可显示 1 轨" in restored.text)
+        assertTrue(restored.recoveryKeys.isEmpty())
+        val disabled = describeAlbumCueRecognition(sources, store.recovery.value, showCueSongs = false)
+        assertTrue("设置中的「在歌曲页显示 CUE 分轨」已关闭" in disabled.text)
+        assertTrue("解析 2 轨 · 专辑页 2 轨 · 歌曲页可显示 0 轨" in disabled.text)
+    }
+
+    @Test fun albumRecognitionKeepsTheReasonWhenNoCueWasMatched() {
+        val audio = temp.newFile("single.wav").toPath()
+        val media = item(audio, "single")
+        WorkshopApi.instance = Host(media, listOf(media))
+
+        val inspected = LibraryProbe.inspectAlbum(listOf(media.id)) { true }
+        val sources = checkNotNull(inspected.albumRecognition)
+        assertTrue(inspected.sheet.tracks.isEmpty())
+        assertEquals(audio, sources.single().audio)
+        assertTrue("没有找到外置或可用的内嵌 CUE" in
+            describeAlbumCueRecognition(sources, SongVisibilityRecords(), showCueSongs = true).text)
+    }
+
     @Test fun currentAlbumRecoveryIncludesBothDiscsAndKeepsManualOpenLocalToItsCue() {
         fun disc(folder: String, title: String, id: String): MediaItem {
             val root = temp.newFolder(folder).toPath()
@@ -436,6 +501,7 @@ class LibraryProbeTest {
         override val hookRegistrar: HookRegistrar get() = error("Unexpected hook access")
 
         override val playback = object : WorkshopApi.Playback {
+            override fun isPlaying() = current != null
             override fun getCurrentMediaItem() = current.also { afterRead?.invoke() }
             override fun seekTo(position: Long) { seeks.add(position) }
             override fun changeExclusive(exclusive: Boolean) = error("Unexpected audio change")

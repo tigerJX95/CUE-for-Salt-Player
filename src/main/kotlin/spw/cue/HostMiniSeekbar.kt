@@ -53,11 +53,4 @@ internal class HostMiniSeekbar {
         JvmModifier.isPublic(it.modifiers) && JvmModifier.isStatic(it.modifiers) &&
             it.parameterCount == 0 && it.returnType == Float::class.javaPrimitiveType
     }.invoke(null) as Float
-
-    private val palette = calls.zipWithNext().filter { (first, second) ->
-        first.type().stringValue() == "(Landroidx/compose/runtime/Composer;)L${second.owner().asInternalName()};" &&
-            second.type().stringValue() == "()J"
-    }.map { (first, second) -> HostCatalog.resolve(first) to HostCatalog.resolve(second) }.distinct().single()
-
-    fun color(composer: Composer): Long = palette.second.invoke(palette.first.invoke(null, composer)) as Long
 }

@@ -6,6 +6,7 @@ import com.xuncorp.spw.workshop.api.PluginPermissionDeniedException
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import java.net.URI
 import java.net.URISyntaxException
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletionException
 import java.util.concurrent.ExecutionException
@@ -14,7 +15,8 @@ import java.util.concurrent.TimeUnit
 internal data class ProbeResult(
     val sheet: CueSheet,
     val matches: Map<Path, MediaItem>,
-    val current: MediaItem?
+    val current: MediaItem?,
+    val albumRecognition: List<AlbumCueRecognitionSource>? = null
 )
 
 internal data class AlbumCue(val tracks: List<CueTrack>, val durationMs: Long) {
@@ -129,27 +131,40 @@ internal object LibraryProbe {
         }
 
     fun inspectAlbum(trackIds: List<String>, active: () -> Boolean): ProbeResult {
-        val discs = resolveAlbumCues(trackIds, active)
-        val first = discs.firstOrNull()
-        val title = first?.first?.album?.takeIf { it.isNotBlank() } ?: first?.third?.title
-        val sheet = CueSheet("专辑 CUE", title, discs.flatMap { it.third.tracks })
-        return ProbeResult(sheet, discs.associate { (item, audio, _) -> audio to item }, current())
+        val sources = localAlbumSources(trackIds, active)
+        val issues = mutableMapOf<Path, CueDiscoveryIssue>()
+        val matches = CueDiscovery.findAll(sources.map { it.second }, issues = issues, active = active)
+        val recognition = sources.map { (item, audio) ->
+            val match = matches[audio]
+            AlbumCueRecognitionSource(
+                audio, match?.path, match?.sheet?.tracks?.filter { it.audio == audio }.orEmpty(), item.duration,
+                Files.isRegularFile(audio) && Files.isReadable(audio), issues[audio] ?: CueDiscoveryIssue.NoCue
+            )
+        }
+        val first = sources.firstOrNull { it.second in matches } ?: sources.firstOrNull()
+        val title = first?.first?.album?.takeIf { it.isNotBlank() } ?: matches[first?.second]?.sheet?.title
+        val sheet = CueSheet("专辑 CUE", title, recognition.flatMap { it.tracks })
+        val matched = sources.filter { (_, audio) -> audio in matches }.associate { (item, audio) -> audio to item }
+        return ProbeResult(sheet, matched, current(), recognition)
     }
 
     fun albumContainsAudio(trackIds: List<String>, audio: Path, active: () -> Boolean): Boolean =
         albumTracks(trackIds.distinct(), active).any { pathOf(it) == audio }
 
     private fun resolveAlbumCues(trackIds: List<String>, active: () -> Boolean): List<Triple<MediaItem, Path, CueSheet>> {
-        if (trackIds.isEmpty() || trackIds.toSet().size != trackIds.size) return emptyList()
-
-        val uniqueSources = albumTracks(trackIds, active)
-            .mapNotNull { item -> pathOf(item)?.let { item to it } }.distinctBy { it.second }.toList()
+        val uniqueSources = localAlbumSources(trackIds, active)
         val matches = CueDiscovery.findAll(uniqueSources.map { it.second }, active = active)
         return uniqueSources.mapNotNull { (item, audio) ->
             val sheet = matches[audio]?.sheet ?: return@mapNotNull null
             val tracks = sheet.tracks.filter { it.audio == audio }
             if (tracks.isEmpty()) null else Triple(item, audio, sheet.copy(tracks = tracks))
         }
+    }
+
+    private fun localAlbumSources(trackIds: List<String>, active: () -> Boolean): List<Pair<MediaItem, Path>> {
+        if (trackIds.isEmpty() || trackIds.toSet().size != trackIds.size) return emptyList()
+        return albumTracks(trackIds, active)
+            .mapNotNull { item -> pathOf(item)?.let { item to it } }.distinctBy { it.second }.toList()
     }
 
     private fun albumTracks(trackIds: List<String>, active: () -> Boolean): Sequence<MediaItem> = sequence {
