@@ -38,7 +38,7 @@ internal class CatalogCueCover(
         for (group in groups) {
             checkActive(active)
             val audio = group.map { it.second }
-            val image = if (audio.size > 1) FolderCover.loadMultiDisc(audio) else FolderCover.loadCatalog(audio.single())
+            val image = if (audio.size > 1) FolderCover.loadAlbum(audio) else FolderCover.loadCatalog(audio.single())
             if (image != null) return image
         }
         return null

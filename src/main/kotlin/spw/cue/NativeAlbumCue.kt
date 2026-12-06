@@ -349,7 +349,7 @@ private fun AlbumCueRows(
             val (loaded, image) = withContext(Dispatchers.IO) {
                 val album = LibraryProbe.findAlbumCue(trackId)
                 val image = album.tracks.firstOrNull()?.audio?.takeIf { onMatch != null }?.let { audio ->
-                    runCatching { FolderCover.load(audio)?.toComposeImageBitmap() }.getOrNull()
+                    runCatching { FolderCover.loadAlbum(listOf(audio))?.toComposeImageBitmap() }.getOrNull()
                 }
                 album to image
             }

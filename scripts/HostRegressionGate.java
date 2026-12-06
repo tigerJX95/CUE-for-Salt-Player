@@ -620,14 +620,46 @@ public class HostRegressionGate {
             .invoke(page,originals,false,Set.of()),"groups");
         List<?> projectionPlans=(List<?>)field(projected,"entries");
         boolean projectedSource=false;
+        Object cueArtwork=null;
+        int cueRows=0;
         for (Object plan:projectionPlans) {
             for (Object row:(List<?>)field(plan,"rows")) {
+                if (row.getClass().getSimpleName().equals("Cue")) {
+                    Object artwork=field(field(row,"song"),"artwork");
+                    require(cueArtwork==null || cueArtwork==artwork,"All segments must share the WAV cover resolver");
+                    cueArtwork=artwork;
+                    cueRows++;
+                }
                 if (!row.getClass().getSimpleName().equals("Original") || !field(row,"sourceId").equals("source")) continue;
                 Object artwork=field(row,"artwork");
                 projectedSource=artwork!=null && artwork.getClass().getMethod("isWave").invoke(artwork).equals(true);
             }
         }
         require(projectedSource,"The expanded view must share the WAV source artwork with the original row");
+        require(cueRows==2 && cueArtwork!=null,"Both WAV segments must expose the shared cover source");
+        Path audio=(Path)target.getClass().getMethod("audioPath",Object.class).invoke(target,source);
+        Path cue=(Path)cueArtwork.getClass().getMethod("getCueFile").invoke(cueArtwork);
+        require(cue!=null && Files.isRegularFile(cue),"The actual song projection must keep the confirmed CUE path");
+        Path cover=audio.resolveSibling("cover.jpg");
+        var jpeg=new java.awt.image.BufferedImage(8,8,java.awt.image.BufferedImage.TYPE_INT_RGB);
+        var paint=jpeg.createGraphics();
+        try {
+            paint.setColor(java.awt.Color.RED);
+            paint.fillRect(0,0,8,8);
+        } finally {
+            paint.dispose();
+        }
+        require(!Files.exists(cover) && javax.imageio.ImageIO.write(jpeg,"jpeg",cover.toFile()),"Write a WAV sidecar JPEG fixture");
+        try {
+            var thumbnail=type("spw.cue.SongArtworkKt").getMethod("readSongThumbnail",Path.class,
+                Path.class,int.class,type("kotlin.jvm.functions.Function0"));
+            Object found=thumbnail.invoke(null,audio,cue,192,callback("kotlin.jvm.functions.Function0",
+                arguments->{throw new AssertionError("The local WAV cover must not wait for the host library");}));
+            require(found!=null && Boolean.TRUE.equals(found.getClass().getMethod("getFromFolder").invoke(found)),
+                "The real projected WAV segments must acquire their same-directory cover.jpg");
+        } finally {
+            Files.deleteIfExists(cover);
+        }
         List<?> expanded=verifyListRows(hooks,target,page,projected,4);
         for (List<?> emitted:List.of(raw,expanded)) {
             boolean installed=false;
@@ -639,7 +671,7 @@ public class HostRegressionGate {
             }
             require(installed,"The real native lazy list must receive the plugin's row content callback");
         }
-        System.out.println("PASS whole WAV cover content is mounted on the actual native and expanded song lists");
+        System.out.println("PASS whole WAV cover content and local cover.jpg on the real CUE song projection");
     }
 
     static void artistStateThroughHostFrame(Path folder,Object binding,Object target,Object page,List<?> originals,Object cueSource) throws Exception {

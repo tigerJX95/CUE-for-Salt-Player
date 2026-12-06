@@ -27,6 +27,7 @@ class CueAlbumSequenceTest {
     private val third = disc("cd3", 0, 8_000)
     private val probe = PlaybackProbe()
     private var active = true
+    private var deferMediaChange = false
 
     @Before fun setUp() {
         WorkshopApi.instance = object : WorkshopApi {
@@ -166,6 +167,73 @@ class CueAlbumSequenceTest {
         assertEquals(Triple("cd2", 7_000L, true), requests.last())
     }
 
+    @Test fun previousDiscNotificationsDoNotCancelAnInFlightAlbumTransition() {
+        start()
+        deferMediaChange = true
+        assertEquals(second.cue.tracks.first(), CueAlbumSequence.advanceAtNativeEnd("Circle"))
+        // The queue is rebuilding and can still report the preceding disc.
+        CueAlbumSequence.sourceChanged(first.audio)
+        CueAlbumSequence.sourceChanged(null)
+        CueAlbumSequence.sourceChanged(first.audio)
+
+        publishMedia(second)
+        deferMediaChange = false
+        assertEquals(first.cue.tracks.first(), CueAlbumSequence.advanceAtNativeEnd("Circle"))
+        assertEquals(listOf("cd1", "cd2", "cd1"), requests.map { it.first })
+    }
+
+    @Test fun thePreviousSourceStopsBeingAcceptedAfterTheSelectedDiscArrives() {
+        start()
+        deferMediaChange = true
+        assertEquals(second.cue.tracks.first(), CueAlbumSequence.advanceAtNativeEnd("Circle"))
+        publishMedia(second)
+        publishMedia(first)
+        publishMedia(second)
+
+        assertFalse(CueAlbumSequence.hasNativeSuccessor("Circle"))
+        assertEquals(listOf("cd1", "cd2"), requests.map { it.first })
+    }
+
+    @Test fun rapidDiscSelectionsKeepTheLastSelectedAlbumPosition() {
+        val sequence = CueAlbumSequence(listOf(first, second, third)) { active }
+        sequence.select(first.id, 0, false)
+        deferMediaChange = true
+        sequence.select(second.id, second.cue.tracks.first().startMs, true)
+        sequence.select(third.id, third.cue.tracks.last().startMs, true)
+        publishMedia(first)
+        publishMedia(second)
+        publishMedia(third)
+
+        deferMediaChange = false
+        assertEquals(first.cue.tracks.first(), CueAlbumSequence.advanceAtNativeEnd("Circle"))
+        assertEquals(listOf("cd1", "cd2", "cd3", "cd1"), requests.map { it.first })
+    }
+
+    @Test fun anUnrelatedSourceCancelsAPendingAlbumTransition() {
+        start()
+        deferMediaChange = true
+        assertEquals(second.cue.tracks.first(), CueAlbumSequence.advanceAtNativeEnd("Circle"))
+        publishMedia(third)
+        publishMedia(second)
+
+        assertFalse(CueAlbumSequence.hasNativeSuccessor("Circle"))
+        assertEquals(listOf("cd1", "cd2"), requests.map { it.first })
+    }
+
+    @Test fun returningToTheOriginalDiscCanSupersedeAPendingSelection() {
+        val sequence = CueAlbumSequence(listOf(first, second)) { active }
+        sequence.select(first.id, 0, false)
+        deferMediaChange = true
+        sequence.select(second.id, second.cue.tracks.first().startMs, true)
+        sequence.select(first.id, first.cue.tracks.last().startMs, true)
+        publishMedia(second)
+        publishMedia(first)
+
+        deferMediaChange = false
+        assertEquals(second.cue.tracks.first(), CueAlbumSequence.advanceAtNativeEnd("Circle"))
+        assertEquals(listOf("cd1", "cd2", "cd1", "cd2"), requests.map { it.first })
+    }
+
     private fun start() = CueAlbumSequence(listOf(first, second)) { active }.select(first.id, 0, false)
 
     private fun disc(id: String, start: Long, secondStart: Long): CueAlbumSequence.Disc {
@@ -176,8 +244,15 @@ class CueAlbumSequenceTest {
         )
         return CueAlbumSequence.Disc(id, audio, AlbumCue(tracks, 10_000)) { at, switch ->
             requests += Triple(id, at, switch)
-            playback.item = MediaItem("Album", "", "", "", audio.toString(), id, duration = 10_000)
+            if (!deferMediaChange) {
+                playback.item = MediaItem("Album", "", "", "", audio.toString(), id, duration = 10_000)
+            }
         }
+    }
+
+    private fun publishMedia(disc: CueAlbumSequence.Disc) {
+        playback.item = MediaItem("Album", "", "", "", disc.audio.toString(), disc.id, duration = 10_000)
+        CueAlbumSequence.sourceChanged(disc.audio)
     }
 
     private class FakePlayback : WorkshopApi.Playback {
