@@ -4,17 +4,12 @@
 
 A desktop Salt Player plugin for external CUE sheets and CUE data embedded in FLAC files. Browse, search, and play individual tracks in Album Details and Songs.
 
-**Current version v1.0.0 · 2026-12-05**
+**Current version v1.1.0 · 2026-12-06**
 
-- **Salt Player 1.20.0.** Update to Workshop API dev25 and Compose Multiplatform 1.13.0. Use SaltUI 3.1.0 supplied by the player and adapt the Songs, Artist Songs, Album Details, playback queue, and cover notification bindings.
-- **Manage tracks and diagnostics.** Use SaltUI text and buttons, with the player's accent color.
-- **Album CUE recognition diagnostics.** In Manage Tracks, check which CUE each audio file matched, track counts, and why tracks could not be found or displayed. Restore hidden and removed tracks for the album or copy the diagnostic summary.
-- **CUE context menu.** Use SaltUI's popup menu with keyboard navigation for hiding and removing CUE tracks.
-- **Playback appearance.** Read the player's theme through SaltUI and initialize the playback state through the public Workshop API.
-- **Playback bar artist.** Fix the return of “Unknown Artist” on full-length CUE sources with available artist credits after the host upgrade.
-- **Album playback scope.** Playback started from Album Details stays within the album in both sequential and shuffle modes. List loop returns to the first track after the album’s last track.
-- **Songs playback scope.** Starting from Songs rebuilds the queue from the Songs list. Both sequential playback and shuffle can then reach tracks from other albums.
-- **Regression checks.** Verify artist fallback and label updates for full-length tracks, album loop from the last track to the first, and queue changes between Album Details and Songs.
+- **Rapid cross-disc selection.** Playback continues from the last selected disc and retains the album’s track order. List loop can return to the first track after the last track.
+- **CUE folder artwork.** Songs looks for local artwork first for whole-file WAV entries with a matching CUE sheet and for their CUE tracks. Album Details can use a shared cover one level above the disc folder even when only one disc matches a CUE sheet. Supports `cover.jpg`, `cover.jpeg`, and capitalization variants up to 32 MiB.
+- **Digital Disc signatures.** Provides the current CUE track’s explicitly credited performer and the CUE album’s artist as separate fields so SPW Digital Disc can match signature images.
+- **Regression checks.** Cover rapid cross-disc selections, folder JPEGs for CUE sources, and the signature metadata used by Digital Disc.
 
 [Version history](CHANGELOG_EN.md)
 
@@ -34,7 +29,7 @@ A CD rip can be stored as one audio file, with its track titles and start positi
 - **Playback controls.** The playback bar and Now Playing show the current track's title, artist, and track-relative progress. The Windows taskbar progress bar also follows the current CUE track. Sequential mode moves between adjacent CUE tracks and continues through the current queue after the source ends. Random mode selects individual CUE tracks and regular songs from that queue. Multi-disc albums can continue across disc boundaries.
 - **Artist credits and desktop titles.** Credits come from the track-level or album-level CUE `PERFORMER`, then the audio file or the library's album artist. Windows taskbar and Ubuntu Dock window titles follow the current track.
 - **Folder artwork.** When Salt Player has no artwork for the album, the plugin can use a cover image next to the audio file. For a multi-disc album, the header can also use artwork from the common parent folder of the disc folders.
-- **Digital Disc integration.** With SPW Digital Disc v1.11.0 enabled, switching CUE tracks triggers the disc eject animation.
+- **Digital Disc integration.** SPW Digital Disc v1.11.0 and later can play the eject animation when switching CUE tracks. Versions with artist signatures can also match signature images using the current CUE track’s performer and album credit.
 
 ## Installation and use
 
@@ -104,12 +99,14 @@ If Salt Player has no native cover, the plugin checks these filenames in order a
 | --- | --- |
 | 1 | `cover.png` |
 | 2 | `cover.jpg` |
-| 3 | `folder.png` |
-| 4 | `folder.jpg` |
+| 3 | `cover.jpeg` |
+| 4 | `folder.png` |
+| 5 | `folder.jpg` |
+| 6 | `folder.jpeg` |
 
-For full-length WAV entries in Songs, the plugin checks the audio folder for artwork first. If there is no usable cover and the file is in a disc folder such as `CD1` or `CD2`, it looks in the parent folder for shared artwork.
+For recognized WAV+CUE files in Songs, whole-file and split entries check the audio folder first, followed by the matched CUE's album folder or the parent of a disc folder such as `CD1` or `CD2`. Case variants are supported, with a 32 MiB file limit.
 
-The shared cover in the album folder is also available during playback. Salt Player’s own artwork takes precedence, with folder artwork filling in when it is unavailable.
+Album Details and the playback views can also use the shared cover in the album folder. Salt Player’s own artwork takes precedence in these views, with folder artwork filling in when it is unavailable.
 
 You can put separate CUE sheets in `Album/CD1/` and `Album/CD2/`, or put one shared sheet in `Album/` with entries such as `FILE "CD1/Disc1.wav" WAVE` and `FILE "CD2/Disc2.wav" WAVE`. A matching CUE sheet beside the audio has priority. Album Details groups discs according to the Salt Player library.
 
@@ -122,11 +119,11 @@ You can put separate CUE sheets in `Album/CD1/` and `Album/CD2/`, or put one sha
 
 ## Compatibility
 
-CUE v1.0.0 requires Salt Player 1.20.0. Users on Salt Player 1.19.3 can continue to use CUE v0.9.0.
+CUE v1.1.0 requires Salt Player 1.20.0. Users on Salt Player 1.19.3 can continue to use CUE v0.9.0.
 
 Windows Microsoft Store and Linux Steam installations also require Salt Player 1.20.0 from their respective channels.
 
-| Platform | Distribution channel | Salt Player version | v1.0.0 verification |
+| Platform | Distribution channel | Salt Player version | v1.1.0 verification |
 | --- | --- | --- | --- |
 | Windows | Steam | 1.20.0 | Host archive checks passed |
 
@@ -146,7 +143,7 @@ Use **JDK 25**. The Gradle Wrapper uses **Gradle 9.8.0**. Run the appropriate co
 | Windows | `build.cmd` |
 | Linux | `bash gradlew clean test plugin` |
 
-The `.spmod` file is generated in `build/libs/CUE_for_Salt_Player_v1.0.0.spmod`.
+The build writes `build/libs/CUE_for_Salt_Player_v1.1.0.spmod`.
 
 Licensed under the [MIT License](../LICENSE).
 

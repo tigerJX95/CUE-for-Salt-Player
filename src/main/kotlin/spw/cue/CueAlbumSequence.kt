@@ -15,21 +15,46 @@ internal class CueAlbumSequence(
         val play: (Long, Boolean) -> Unit
     )
 
-    private class Position(val sequence: CueAlbumSequence, val index: Int) {
+    private class Position(
+        val sequence: CueAlbumSequence, val index: Int, observedSource: Path?, previous: Position?
+    ) {
         val disc = checkNotNull(sequence.discs[index])
         val startedAt = System.nanoTime()
+        val needsQueue = previous?.disc?.id != disc.id
+        @Volatile private var supersededSources = pendingSources(observedSource, previous)
+
+        private fun pendingSources(observedSource: Path?, previous: Position?): Set<Path>? {
+            val priorPending = previous?.supersededSources
+            if (matches(observedSource) && priorPending == null) return null
+            return buildSet {
+                observedSource?.let(::add)
+                if (previous != null && priorPending != null) {
+                    addAll(priorPending)
+                    add(previous.disc.audio)
+                }
+                remove(disc.audio)
+            }
+        }
+
         fun matches(audio: Path?) = disc.audio == audio
+
+        fun acceptsSource(audio: Path): Boolean {
+            if (matches(audio)) {
+                supersededSources = null
+                return true
+            }
+            return supersededSources?.contains(audio) == true
+        }
     }
 
     fun hasDisc(id: String): Boolean = discs.any { it?.id == id }
 
     fun select(id: String, position: Long, switchSource: Boolean) {
         val index = discs.indexOfFirst { it?.id == id }
-        val selected = Position(this, index)
-        val previous = current.getAndSet(selected)
+        val observedSource = LibraryProbe.pathOf(LibraryProbe.current())
+        val selected = checkNotNull(current.updateAndGet { Position(this, index, observedSource, it) })
         try {
-            val needsQueue = previous?.disc?.id != selected.disc.id
-            selected.disc.play(position, switchSource || needsQueue)
+            selected.disc.play(position, switchSource || selected.needsQueue)
         } catch (error: Exception) {
             current.compareAndSet(selected, null)
             throw error
@@ -44,8 +69,10 @@ internal class CueAlbumSequence(
         }
 
         fun sourceChanged(audio: Path?) {
+            if (audio == null) return
             val selected = current.get() ?: return
-            if (audio != null && audio != selected.disc.audio) current.compareAndSet(selected, null)
+            // A queue reload can report the old source until the new disc is ready.
+            if (!selected.acceptsSource(audio)) current.compareAndSet(selected, null)
         }
 
         fun step(from: CueTrack, step: Int): CueTrack? {
@@ -106,7 +133,7 @@ internal class CueAlbumSequence(
 
         private fun move(from: Position, step: Int, loop: Boolean = false): CueTrack? {
             val (index, track) = destination(from, step, loop) ?: return null
-            val target = Position(from.sequence, index)
+            val target = Position(from.sequence, index, from.disc.audio, from)
             if (!current.compareAndSet(from, target)) return null
             try {
                 target.disc.play(track.startMs, true)

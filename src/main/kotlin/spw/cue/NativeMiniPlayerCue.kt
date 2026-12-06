@@ -127,8 +127,12 @@ internal class NativeMiniPlayerCue(
         albumAccentStatus = "使用宿主 SaltUI 配色"
         status("跟踪当前分轨")
         scope.launch {
+            var observedItem: Any? = null
             combine(host.current, cueRevision, CueSongOrder.wholeSourceId) { item, _, _ -> item }.collectLatest { item ->
-                CueAlbumSequence.sourceChanged(item?.let(::audioPath))
+                if (item !== observedItem && host.current.value === item) {
+                    observedItem = item
+                    CueAlbumSequence.sourceChanged(item?.let(::audioPath))
+                }
                 if (item == null || display.value?.item !== item || !followsCue(item)) clearDisplay()
                 if (item != null && active()) {
                     val id = host.id.invoke(item) as? String
@@ -308,7 +312,7 @@ internal class NativeMiniPlayerCue(
                 val playbackItem = runCatching { LibraryProbe.current() }.getOrNull()
                 val path = playbackItem?.takeIf { LibraryProbe.pathOf(it) == audio }?.path
                 if (path != null) {
-                    discLink.publish(path, track.startFrame)
+                    discLink.publish(path, track.startFrame, track.declaredPerformer, sheet?.albumPerformer)
                     linkedStart = track.startFrame
                 }
             }

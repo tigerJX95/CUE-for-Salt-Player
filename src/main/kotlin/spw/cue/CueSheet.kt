@@ -26,7 +26,8 @@ internal data class CueTrack(
     val index00Frame: Long?,
     val pregapFrame: Long?,
     val startMs: Long = startFrame * 1_000 / 75,
-    val endMs: Long? = nextStartFrame?.let { it * 1_000 / 75 }
+    val endMs: Long? = nextStartFrame?.let { it * 1_000 / 75 },
+    val declaredPerformer: String? = performer
 )
 
 // Metadata may change or gain a fallback artist without changing the playing segment.
@@ -168,7 +169,8 @@ internal object CueParser {
         return CueSheet(encoding, album, drafts.filter { it.isAudio }.map { track ->
             CueTrack(track.number, track.title?.takeIf { it.isNotBlank() } ?: "TRACK %02d".format(track.number),
                 track.performer.artistName() ?: performer,
-                track.audio, track.start(), ends[track.number], track.indexes[0], track.pregap)
+                track.audio, track.start(), ends[track.number], track.indexes[0], track.pregap,
+                declaredPerformer = track.performer.artistName())
         }, performer)
     }
 

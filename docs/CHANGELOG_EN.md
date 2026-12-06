@@ -2,6 +2,15 @@
 
 [中文](CHANGELOG.md) | [English](CHANGELOG_EN.md)
 
+## v1.0.0 — 2026-12-05
+
+- **Salt Player 1.20.0.** Updated to Workshop API dev25 and Compose Multiplatform 1.13.0 and adopted the host’s SaltUI 3.1.0. Updated the Songs, Artist Songs, Album Details, playback queue, and cover notification bindings.
+- **Track management and CUE diagnostics.** Manage Tracks follows the player’s accent color. View each audio file’s matching CUE sheet and parsed and visible track counts, restore this album’s tracks, or copy the diagnostic summary.
+- **Context menus and playback state.** Hide and remove CUE tracks through a keyboard-accessible SaltUI menu. The plugin reads the host theme and initializes playback state through the public Workshop API.
+- **Full-length track artist credits.** Fixed a playback bar regression that showed “Unknown Artist” even when an artist credit was available.
+- **Playback scope.** Starting in Album Details uses the album queue for sequential and shuffle playback, and list loop returns to the first track. Starting in Songs uses the current Songs list.
+- **Regression checks.** Cover full-length track artist credits, album loop from the last track to the first, and queue changes between Album Details and Songs.
+
 ## v0.9.0 — 2026-11-28
 
 - **One CUE sheet across disc folders.** Place a CUE sheet in the album folder and reference audio in CD1, CD2, or other disc folders. Refresh CUE updates the tracks for discs that share the sheet.

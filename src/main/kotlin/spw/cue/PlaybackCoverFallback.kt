@@ -26,8 +26,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal fun readPlaybackCover(
     audio: Path, cache: FolderCover.DecodedCache? = null, libraryArtwork: () -> ByteArray? = { null }
 ): BufferedImage? {
-    if (CueDiscovery.find(audio) == null) return null
-    return FolderCover.loadSong(audio, cache = cache) ?: libraryArtwork()?.let { FolderCover.decodeEmbedded(it, 512) }
+    val cue = CueDiscovery.find(audio) ?: return null
+    return FolderCover.loadSong(audio, cache = cache, cueFile = cue.path)
+        ?: libraryArtwork()?.let { FolderCover.decodeEmbedded(it, 512) }
 }
 
 @OptIn(UnstableSpwWorkshopApi::class)

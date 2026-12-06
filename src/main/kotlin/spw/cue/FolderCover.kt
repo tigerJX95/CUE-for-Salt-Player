@@ -3,6 +3,7 @@ package spw.cue
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -14,7 +15,8 @@ import javax.imageio.stream.ImageInputStream
 import javax.imageio.stream.MemoryCacheImageInputStream
 
 internal object FolderCover {
-    private val names = listOf("cover.png", "cover.jpg", "folder.png", "folder.jpg")
+    private const val MAX_COVER_BYTES = 32 * 1024 * 1024
+    private val names = listOf("cover.png", "cover.jpg", "cover.jpeg", "folder.png", "folder.jpg", "folder.jpeg")
 
     // Used by the playback collector. Cache decoded files, not missing covers or library lookups.
     class DecodedCache {
@@ -45,9 +47,11 @@ internal object FolderCover {
         return loadDirectory(directory, maxSize)
     }
 
-    fun loadSong(audio: Path, maxSize: Int = 512, cache: DecodedCache? = null): BufferedImage? {
+    fun loadSong(audio: Path, maxSize: Int = 512, cache: DecodedCache? = null, cueFile: Path? = null): BufferedImage? {
         val directory = audio.parent ?: return null
-        return loadDirectory(directory, maxSize, cache) ?: discAlbumDirectory(directory)?.let { loadDirectory(it, maxSize, cache) }
+        val cueDirectory = cueFile?.parent?.takeIf { directory.startsWith(it) }
+        return sequenceOf(directory, cueDirectory, discAlbumDirectory(directory))
+            .filterNotNull().distinct().firstNotNullOfOrNull { loadDirectory(it, maxSize, cache) }
     }
 
     // A catalog thumbnail exposes only its representative audio, not the album's track list.
@@ -55,11 +59,12 @@ internal object FolderCover {
     // Callers must first verify that the representative audio has a matching CUE.
     fun loadCatalog(audio: Path, maxSize: Int = 512): BufferedImage? {
         val directory = audio.parent ?: return null
-        return discAlbumDirectory(directory)?.let { loadDirectory(it, maxSize) } ?: loadDirectory(directory, maxSize)
+        return discAlbumDirectory(directory)?.let { loadDirectory(it, maxSize) } ?: load(audio, maxSize)
     }
 
-    fun loadMultiDisc(audioFiles: List<Path>, maxSize: Int = 512): BufferedImage? {
+    fun loadAlbum(audioFiles: List<Path>, maxSize: Int = 512): BufferedImage? {
         val directories = audioFiles.mapNotNull { it.parent }.distinct()
+        if (directories.size == 1) return loadSong(audioFiles.first { it.parent != null }, maxSize)
         val shared = directories.firstOrNull()?.parent?.takeIf { candidate ->
             directories.size > 1 && candidate.parent != null && directories.all { it.parent == candidate }
         }
@@ -67,32 +72,45 @@ internal object FolderCover {
     }
 
     private fun loadDirectory(directory: Path, maxSize: Int, cache: DecodedCache? = null): BufferedImage? {
-        for (name in names) {
-            val path = directory.resolve(name)
-            try {
-                val image = if (cache == null) {
-                    if (!Files.isRegularFile(path, NOFOLLOW_LINKS) || Files.size(path) !in 1..16_777_216) continue
-                    readFile(path, maxSize)
-                } else {
-                    val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-                    if (!attrs.isRegularFile || attrs.size() !in 1..16_777_216) continue
-                    cache.read(path, maxSize, attrs)
-                }
-                if (image != null) return image
-            } catch (_: IOException) {
-                continue
-            } catch (_: SecurityException) {
-                continue
+        for (name in names) loadCandidate(directory.resolve(name), maxSize, cache)?.let { return it }
+        // Windows normally resolves case variants without a directory scan.
+        // The second pass is for case-sensitive mounts and local filesystems.
+        val variants = try {
+            Files.newDirectoryStream(directory).use { entries ->
+                entries.asSequence().filter { path ->
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    val name = path.fileName.toString()
+                    name !in names && name.lowercase() in names
+                }.sortedWith(compareBy({ names.indexOf(it.fileName.toString().lowercase()) },
+                    { it.fileName.toString() })).toList()
             }
+        } catch (_: IOException) {
+            return null
+        } catch (_: DirectoryIteratorException) {
+            return null
+        } catch (_: SecurityException) {
+            return null
         }
-        return null
+        return variants.firstNotNullOfOrNull { loadCandidate(it, maxSize, cache) }
+    }
+
+    private fun loadCandidate(path: Path, maxSize: Int, cache: DecodedCache?): BufferedImage? = try {
+        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+        val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        if (!attrs.isRegularFile || attrs.size() !in 1..MAX_COVER_BYTES.toLong()) null
+        else if (cache == null) readFile(path, maxSize)
+        else cache.read(path, maxSize, attrs)
+    } catch (_: IOException) {
+        null
+    } catch (_: RuntimeException) {
+        null
     }
 
     private fun readFile(path: Path, maxSize: Int): BufferedImage? =
         FileImageInputStream(path.toFile()).use { decode(it, maxSize, folderImage = true) }
 
     fun decodeEmbedded(bytes: ByteArray, maxSize: Int): BufferedImage? {
-        if (bytes.size !in 1..16_777_216) return null
+        if (bytes.size !in 1..MAX_COVER_BYTES) return null
         return MemoryCacheImageInputStream(ByteArrayInputStream(bytes)).use { decode(it, maxSize, folderImage = false) }
     }
 

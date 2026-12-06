@@ -928,12 +928,12 @@ internal class NativeSongCue(
         var matchedTracks = 0
         for (source in catalogue.all) {
             if (!active() || Thread.currentThread().isInterrupted) throw InterruptedException()
-            val sheet = cues[source.audio]?.sheet ?: continue
-            val segments = sheet.tracks.filter { it.audio == source.audio }
+            val cue = cues[source.audio] ?: continue
+            val segments = cue.sheet.tracks.filter { it.audio == source.audio }
             if (segments.isEmpty()) continue
             matchedSources++
             matchedTracks += segments.size
-            projectSource(source, sheet, segments, catalogue.originalIds, songs, sources, artwork[source.entity])
+            projectSource(source, cue, segments, catalogue.originalIds, songs, sources, artwork[source.entity])
         }
         return Indexed(catalogue, sources, songs, cues, matchedSources, matchedTracks)
     }
@@ -946,15 +946,15 @@ internal class NativeSongCue(
         for ((audio, affected) in cached.catalogue.sourcesFor(paths)) {
             if (!active() || Thread.currentThread().isInterrupted) throw InterruptedException()
             val oldCount = cached.cues[audio]?.sheet?.tracks?.count { it.audio == audio } ?: 0
-            val sheet = cues[audio]?.sheet
-            val segments = sheet?.tracks?.filter { it.audio == audio }.orEmpty()
+            val cue = cues[audio]
+            val segments = cue?.sheet?.tracks?.filter { it.audio == audio }.orEmpty()
             if (oldCount > 0) matchedSources -= affected.size
             if (segments.isNotEmpty()) matchedSources += affected.size
             matchedTracks += (segments.size - oldCount) * affected.size
             for (source in affected) {
                 sources.remove(source.entity)?.forEach { songs.remove(it.song.key) }
-                if (sheet != null && segments.isNotEmpty()) {
-                    projectSource(source, sheet, segments, cached.catalogue.originalIds, songs, sources)
+                if (cue != null && segments.isNotEmpty()) {
+                    projectSource(source, cue, segments, cached.catalogue.originalIds, songs, sources)
                 }
             }
         }
@@ -962,17 +962,18 @@ internal class NativeSongCue(
     }
 
     private fun projectSource(
-        input: CueSongSource, sheet: CueSheet, segments: List<CueTrack>, originalIds: Set<String>,
+        input: CueSongSource, cue: LocatedCue, segments: List<CueTrack>, originalIds: Set<String>,
         songs: MutableMap<String, Song>, sources: MutableMap<Any, List<ProjectedTrack>>, cachedArtwork: SongArtwork? = null
     ) {
         val (entity, id, audio) = input
+        val sheet = cue.sheet
         if (id.isBlank() || !Files.isRegularFile(audio) || !Files.isReadable(audio)) return
         val fileDuration = target.duration(entity)
         val source = AlbumHookTarget.Track(id, entity)
         val sourceArtist = target.artist(entity)
         val wholeArtist = sourceArtist ?: sheet.albumPerformer ?: LibraryProbe.releaseNameArtist(audio, target.title(entity))
         val album = target.album(entity) ?: sheet.title.orEmpty()
-        val artwork = cachedArtwork ?: SongArtwork(id, audio)
+        val artwork = cachedArtwork?.takeIf { it.cueFile == cue.path } ?: SongArtwork(id, audio, cue.path)
         val split = buildList {
             for (segment in segments) {
                 val window = CuePlaybackWindow.from(segment, fileDuration) ?: continue

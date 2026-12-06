@@ -315,7 +315,7 @@ internal class NativeCoverFallback private constructor(
                 if (sources.isEmpty() || !active()) return@produceState
                 try {
                     value = runInterruptible(gridReads) {
-                        FolderCover.loadMultiDisc(sources.map { it.audio })?.toComposeImageBitmap()
+                        FolderCover.loadAlbum(sources.map { it.audio })?.toComposeImageBitmap()
                     }
                 } catch (error: CancellationException) {
                     throw error
