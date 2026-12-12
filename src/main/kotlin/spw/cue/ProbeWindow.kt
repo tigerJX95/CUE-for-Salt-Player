@@ -326,6 +326,7 @@ internal class ProbeWindow(
         if (!canReadLibrary() || worker != null) return null
         val data = result ?: return null
         val track = data.sheet.tracks.getOrNull(selectedRow) ?: return null
+        if (visibility()?.value?.removedFromLibrary?.contains(SongVisibility.key(track)) == true) return null
         val source = data.matches[track.audio] ?: return null
         if (source.id.isBlank() || track.startMs !in 0 until source.duration) return null
         val samePlayingFile = if (playing == null) LibraryProbe.canSeek(track, data.current)

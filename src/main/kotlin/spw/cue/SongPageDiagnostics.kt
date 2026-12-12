@@ -79,7 +79,9 @@ internal class SongPageDiagnostics {
                 append("已隐藏 $hidden 条、已从曲库移除 $removed 条")
             }
             if (cues == 0 && playable > 0) {
-                if (hidden + removed == playable) append(" · 可点播分轨均已隐藏或移除，可在「管理分轨」恢复")
+                if (hidden + removed == playable) append(" · 可点播分轨均已隐藏或移除")
+                if (hidden > 0) append(" · 可在「管理分轨」解除隐藏")
+                if (removed > 0) append(" · 重新导入对应整轨音频以恢复已移除分轨")
                 else if (searching) append(" · 当前搜索未找到可显示的分轨")
             }
         }

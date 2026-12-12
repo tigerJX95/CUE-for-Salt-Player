@@ -26,13 +26,14 @@ internal object HostCatalog {
     val media by lazy { type("com.xuncorp.pisces.PiscesMediaItem") }
 
     private val markers = listOf(
-        "AlbumContentScreen.kt:", "TrackLazyColumn (TrackLazyColumn.kt:", "TrackScreen (TrackScreen.kt:",
+        "AlbumContentScreen.kt:", "TrackLazyColumn (TrackLazyColumn.kt:", "SelectableLazyColumn (SelectableLazyColumn.kt:", "TrackScreen (TrackScreen.kt:",
         "toPiscesMediaItem", "AlbumCover (AlbumCover.kt:", "ArtistCoverImage (ArtistCoverImage.kt:",
         "TrackItemContent (TrackItem.kt:", "GoToNowPlaying (GoToNowPlaying.kt:",
         "TrackPage (ArtistContentScreen.kt:", "ArtistContentScreen (ArtistContentScreen.kt:", "ArtistWithTracks",
         "MiniPlayer (MiniPlayerContent.kt:", "MiniPlayerCoverItem (MiniPlayerCoverItem.kt:",
         "MiniPlayerControl (MiniPlayerControl.kt:", "MiniTimeSeekbar (MiniTime.kt:", "MiniTimeText (MiniTime.kt:",
         "MainWindow (MainWindow.kt:", "updateMainWindowVisible", "Failed to update taskbar progress",
+        "Failed to read drag data files", "Failed to scan tracks",
         "mixStreamCallback.onEnded"
     )
     private val index by lazy { scan() }
@@ -75,16 +76,6 @@ internal object HostCatalog {
                 parameters[2] == list.parameterTypes[6] && parameters[3] == Function2::class.java &&
                 parameters[10].name == "com.moriafly.salt.ui.popup.PopupState" && parameters.last().isInterface
         }) { "无法确认曲目列表构建器" }
-
-    fun stickyHeader(): Method {
-        val owner = owner("TrackLazyColumn (TrackLazyColumn.kt:")
-        return owner.declaredMethods.single { method ->
-            Modifier.isStatic(method.modifiers) && method.returnType == Void.TYPE &&
-                code(method).filterIsInstance<LoadConstantInstruction>().any {
-                    (it.constantEntry() as? StringEntry)?.stringValue()?.contains("TrackStickyHeader (TrackLazyColumn.kt:") == true
-                }
-        }
-    }
 
     fun code(method: Method): List<CodeElement> = code(method.declaringClass, method.name, method.hostDescriptor())
     fun calls(method: Method): List<InvokeInstruction> = code(method).filterIsInstance<InvokeInstruction>()

@@ -140,15 +140,20 @@ internal fun ProbeWindowContent(
     var query by remember(viewKey) { mutableStateOf("") }
     var filter by remember(viewKey) { mutableStateOf(CueTrackStatusFilter.All) }
     val trackKeys = remember(tracks) { tracks.map(SongVisibility::key) }
+    val managedKeys = remember(trackKeys, visibility.removedFromLibrary) {
+        trackKeys.filterTo(hashSetOf()) { it !in visibility.removedFromLibrary }
+    }
     val filteredTracks = remember(tracks, trackKeys, query, filter, visibility) {
         filterManagedCueTracks(tracks, trackKeys, query, filter, visibility)
     }
     var checkedKeys by remember(viewKey, query, filter) { mutableStateOf(emptySet<String>()) }
-    LaunchedEffect(viewKey, trackKeys) {
-        checkedKeys = checkedKeys.intersect(trackKeys.toSet())
+    LaunchedEffect(viewKey, managedKeys) {
+        checkedKeys = checkedKeys.intersect(managedKeys)
     }
-    val rows = remember(tracks, trackKeys, filteredTracks) { cueWindowRows(tracks, trackKeys, filteredTracks) }
-    val playingIndex = cueWindowPlayingIndex(tracks, playingTrack)
+    val rows = remember(tracks, trackKeys, filteredTracks, visibility.removedFromLibrary) {
+        cueWindowRows(tracks, trackKeys, filteredTracks, visibility.removedFromLibrary)
+    }
+    val playingIndex = cueWindowPlayingIndex(tracks, playingTrack).takeIf { trackKeys.getOrNull(it) in managedKeys } ?: -1
     var locateRevision by remember(viewKey) { mutableStateOf(0L) }
     var locateTarget by remember(viewKey) { mutableStateOf(-1) }
     var handledLocate by remember(viewKey) { mutableStateOf(0L) }
@@ -241,7 +246,7 @@ internal fun ProbeWindowContent(
                 )
             }
 
-            if (tracks.isNotEmpty()) {
+            if (managedKeys.isNotEmpty()) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     BasicTextField(
@@ -259,10 +264,10 @@ internal fun ProbeWindowContent(
                         }
                     )
                     if (query.isNotEmpty()) ProbeAction("清除", enabled = !busy) { query = "" }
-                    ProbeText("${filteredTracks.size} / ${tracks.size} 轨", colors.secondary, 12)
+                    ProbeText("${filteredTracks.size} / ${managedKeys.size} 轨", colors.secondary, 12)
                 }
             }
-            if (tracks.isNotEmpty()) {
+            if (managedKeys.isNotEmpty()) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     CueTrackStatusFilter.entries.forEach { option ->
@@ -286,8 +291,8 @@ internal fun ProbeWindowContent(
                     ProbeText("已勾选 ${checkedKeys.size} 轨 · 点击左侧方框可多选", colors.secondary, 13)
                 }
             }
-            if (visibility.hiddenInSongs.isNotEmpty() || visibility.removedFromLibrary.isNotEmpty()) {
-                val albumKeys = trackKeys.filterTo(mutableSetOf()) { visibility.label(it) != null }
+            if (visibility.hiddenInSongs.any { it !in visibility.removedFromLibrary }) {
+                val albumKeys = managedKeys.intersect(visibility.hiddenInSongs)
                 val recovery = cueRecoveryPlan(checkedKeys, filteredTracks, trackKeys, visibility)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ProbeAction("恢复勾选分轨（${recovery.checked.size}）", enabled = !busy && recovery.checked.isNotEmpty()) {
@@ -306,7 +311,6 @@ internal fun ProbeWindowContent(
                     ProbeAction("全部恢复", enabled = !busy) { onRestoreHiddenSongs(null) }
                 }
             }
-
             Column(
                 Modifier.weight(1f).fillMaxWidth().clip(panelShape)
                     .background(colors.panel).border(1.dp, colors.border, panelShape)
@@ -314,7 +318,7 @@ internal fun ProbeWindowContent(
                 if (filteredTracks.isEmpty()) {
                     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         ProbeText(
-                            if (busy) "正在读取 CUE…" else if (tracks.isEmpty()) "暂无分轨" else "没有匹配的分轨",
+                            if (busy) "正在读取 CUE…" else if (managedKeys.isEmpty()) "暂无分轨" else "没有匹配的分轨",
                             colors.secondary, 15, alignment = TextAlign.Center
                         )
                     }
@@ -378,7 +382,8 @@ internal fun ProbeWindowContent(
         }
 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            ProbeText(status, colors.secondary, 13, Modifier.weight(1f).padding(end = 12.dp), lines = 2)
+            val message = if (!diagnostics && !busy && tracks.isNotEmpty() && managedKeys.isEmpty()) "" else status
+            ProbeText(message, colors.secondary, 13, Modifier.weight(1f).padding(end = 12.dp), lines = 2)
             if (!diagnostics) {
                 ProbeAction(playLabel ?: "播放分轨", enabled = playLabel != null && selectedVisible, primary = true, onClick = onSeek)
             }

@@ -1,7 +1,8 @@
 package spw.cue
 
-import androidx.compose.runtime.Composer
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.currentComposer
 import com.moriafly.salt.ui.UnstableSaltUiApi
 import com.moriafly.salt.ui.popup.PopupMenuAnchor
@@ -13,6 +14,8 @@ import java.lang.classfile.instruction.ConstantInstruction.LoadConstantInstructi
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.lang.reflect.ParameterizedType
+import java.util.WeakHashMap
 
 internal const val CUE_SONG_KEY_PREFIX = "spw.cue.support:songs:"
 
@@ -22,11 +25,28 @@ internal class NativeSongSelection private constructor(
     private val scrollState: Method,
     private val selectedKeys: Method,
     private val setSelectedKeys: Method,
+    private val selectedTracks: Method?,
     private val popup: Method,
     private val listOwner: Class<*>
 ) {
+    @Volatile private var mixedMenuRoute: ((Set<*>, String) -> Boolean)? = null
+    private val projectedStates = WeakHashMap<Any, Unit>()
+
+    val stateType: Class<*> get() = scrollState.returnType
     fun state(selector: Any?): Any? = selector?.let { scrollState.invoke(it) }
     fun keys(state: Any): Set<*> = selectedKeys.invoke(state) as Set<*>
+
+    fun rememberProjectedState(state: Any) {
+        synchronized(projectedStates) { projectedStates[state] = Unit }
+    }
+
+    fun deselectCueRows(rowKeys: Set<String>) {
+        val states = synchronized(projectedStates) { projectedStates.keys.toList() }
+        for (state in states) {
+            val selected = keys(state)
+            if (selected.any { it in rowKeys }) setSelectedKeys.invoke(state, selected - rowKeys)
+        }
+    }
 
     fun toggle(state: Any, key: String) {
         val current = keys(state)
@@ -40,30 +60,79 @@ internal class NativeSongSelection private constructor(
         if (hidden.isNotEmpty()) setSelectedKeys.invoke(state, current - hidden.toSet())
     }
 
-    fun guardBatchMenu(trackId: (Any) -> String): AutoCloseable =
-        WorkshopApi.hookRegistrar.replaceComposable(
-            popup.declaringClass.name, popup.name, listOwner.name, popup.parameterTypes.take(4).map { it.name }, 50
-        ) { call ->
-            val args = call.arguments
-            val state = args[0] as PopupState
-            val selected = args[1] as Set<*>
-            if (selected.any { it != null && trackId(it).startsWith(CUE_SONG_KEY_PREFIX) }) {
-                // The host's batch menu expects persisted file IDs and file-level playback.
-                if (state.expend) {
-                    LaunchedEffect(state) {
-                        state.dismiss()
-                        WorkshopApi.ui.toast("含 CUE 分轨的选择暂不支持批量操作", WorkshopApi.Ui.ToastType.Warning)
+    fun cueMenuRequest(builder: Method, args: Array<Any?>, selector: Any): NativeCueMenuRequest? {
+        val selection = selectedTracks ?: return null
+        if (mixedMenuRoute == null || args.getOrNull(5) !== selector ||
+            builder.parameterTypes.getOrNull(10) != PopupState::class.java ||
+            builder.parameterTypes.getOrNull(11) != MutableState::class.java) return null
+        val state = args[10] as? PopupState ?: return null
+        val anchor = args[11] as? MutableState<*> ?: return null
+        val currentAnchor = anchor.value
+        if (currentAnchor != null && currentAnchor !is PopupMenuAnchor) return null
+        @Suppress("UNCHECKED_CAST")
+        return NativeCueMenuRequest(state, anchor as MutableState<PopupMenuAnchor?>,
+            { selection.invoke(selector) as Set<*> },
+            { tracks, key -> mixedMenuRoute?.invoke(tracks, key) == true }
+        )
+    }
+
+    fun guardBatchMenu(
+        trackId: (Any) -> String, cueEntry: (Any) -> String?, hide: (Set<String>) -> Unit, remove: (Set<String>) -> Unit
+    ): AutoCloseable {
+        val native = runCatching { NativeSongMenu(NativeSongMenu.resolve(popup), popup.declaringClass, hide, remove) }
+            .mapCatching { it to it.install() }.getOrNull()
+        val isCue: (Any) -> Boolean = { trackId(it).startsWith(CUE_SONG_KEY_PREFIX) }
+        fun menuSelection(tracks: Set<*>) = CueSongMenuSelection.from(tracks, isCue, cueEntry)
+        val guard = try {
+            WorkshopApi.hookRegistrar.replaceComposable(
+                popup.declaringClass.name, popup.name, listOwner.name, popup.parameterTypes.take(4).map { it.name }, 50
+            ) { call ->
+                val args = call.arguments
+                val state = args[0] as PopupState
+                val selected = args[1] as Set<*>
+                val anchor = args[3] as? PopupMenuAnchor
+                if (selected.none { it != null && isCue(it) }) {
+                    if (anchor != null) native?.first?.select(anchor, null, false)
+                    renderBatchMenu(args, selected)
+                } else {
+                    val nativeTracks = if (native != null && anchor != null) {
+                        native.first.select(anchor, menuSelection(selected), state.expend)
+                    } else null
+                    if (nativeTracks != null && native != null && anchor != null) {
+                        if (nativeTracks.isEmpty()) native.first.cueOnlyMenu(state, anchor)
+                        else renderBatchMenu(args, nativeTracks)
+                    } else if (state.expend) {
+                        LaunchedEffect(state) {
+                            state.dismiss()
+                            WorkshopApi.ui.toast("请右键分轨，使用隐藏或移除分轨操作", WorkshopApi.Ui.ToastType.Warning)
+                        }
                     }
                 }
-            } else {
-                val composer = currentComposer
-                try {
-                    popup.invoke(null, args[0], args[1], args[2], args[3], composer, 0, 0)
-                } catch (error: InvocationTargetException) {
-                    throw error.targetException
-                }
+            }
+        } catch (error: Throwable) {
+            native?.second?.close()
+            throw error
+        }
+        if (native != null) {
+            mixedMenuRoute = { tracks, key ->
+                tracks.any { it != null && trackId(it) == key } && menuSelection(tracks) != null
             }
         }
+        return AutoCloseable {
+            mixedMenuRoute = null
+            try { guard.close() } finally { native?.second?.close() }
+        }
+    }
+
+    @Composable
+    private fun renderBatchMenu(args: List<Any?>, tracks: Set<*>) {
+        val composer = currentComposer
+        try {
+            popup.invoke(null, args[0], tracks, args[2], args[3], composer, 0, 0)
+        } catch (error: InvocationTargetException) {
+            throw error.targetException
+        }
+    }
 
     companion object {
         fun resolve(nativeList: Method): NativeSongSelection? = runCatching {
@@ -82,6 +151,11 @@ internal class NativeSongSelection private constructor(
             val write = state.methods.single {
                 it.returnType == Void.TYPE && it.parameterTypes.toList() == listOf(Set::class.java)
             }
+            val selectedTracks = selector.methods.singleOrNull { method ->
+                method.parameterCount == 0 && method.returnType == Set::class.java &&
+                    (method.genericReturnType as? ParameterizedType)
+                        ?.actualTypeArguments?.singleOrNull() == HostCatalog.track
+            }
             val popup = owner.declaredMethods.flatMap(HostCatalog::calls).filter {
                 ";Ljava/util/Set;" in it.type().stringValue() &&
                     it.type().stringValue().endsWith(";Landroidx/compose/runtime/Composer;II)V")
@@ -95,7 +169,7 @@ internal class NativeSongSelection private constructor(
                     }
             }
             HostCatalog.requireSingleCall(owner, popup)
-            NativeSongSelection(setter, scroll, keys, write, popup, owner)
+            NativeSongSelection(setter, scroll, keys, write, selectedTracks, popup, owner)
         }.getOrNull()
     }
 }

@@ -9,8 +9,11 @@ import java.util.concurrent.atomic.AtomicReference
 class PlaybackProbe : PlaybackExtensionPoint {
     override fun onBeforeLoadLyrics(mediaItem: PlaybackExtensionPoint.MediaItem): String? {
         mediaChanged?.invoke()
-        return null
+        return cueLyrics?.invoke(mediaItem, true)
     }
+
+    override fun onAfterLoadLyrics(mediaItem: PlaybackExtensionPoint.MediaItem): String? =
+        cueLyrics?.invoke(mediaItem, false)
 
     override fun onStateChanged(state: PlaybackExtensionPoint.State) {
         if (state == PlaybackExtensionPoint.State.Ended && !runCatching { queuePlaybackOwnsEnd?.invoke() == true }.getOrDefault(false)) {
@@ -50,6 +53,7 @@ class PlaybackProbe : PlaybackExtensionPoint {
             playingState.set(null)
         }
         @Volatile internal var mediaChanged: (() -> Unit)? = null
+        @Volatile internal var cueLyrics: ((PlaybackExtensionPoint.MediaItem, Boolean) -> String?)? = null
         @Volatile internal var lastSeek: Sample? = null
             private set
         @Volatile internal var lastPosition: Sample? = null

@@ -23,7 +23,8 @@ class CueSelectionScopeTest {
     @Test fun batchRemoveFromTheVisibleListKeepsAllSelectedRecoveryEntries() {
         val store = SongVisibility(temp.root.toPath().resolve("song-visibility.txt"))
         store.remove(CueRemoval.selectedEntries(entries, setOf("cue:0", "cue:1", "cue:2"), store))
-        assertEquals(3, filterManagedCueTracks(tracks, keys, "", CueTrackStatusFilter.Removed, store.recovery.value).size)
+        assertEquals(keys.toSet(), store.recovery.value.removedFromLibrary)
+        assertTrue(filterManagedCueTracks(tracks, keys, "", CueTrackStatusFilter.All, store.recovery.value).isEmpty())
         assertTrue(CueRemoval.selectedEntries(entries, setOf("cue:0", "cue:1"), store).isEmpty())
     }
 

@@ -39,12 +39,12 @@ class CueRefreshRecoveryTest {
         visibility.remove(setOf(selected, removed))
         assertEquals("已隐藏 · 已移除", visibility.recovery.value.label(selected))
 
-        visibility.restore(setOf(selected))
+        visibility.restoreHidden(setOf(selected))
 
         val reopened = SongVisibility(path)
-        assertEquals(SongVisibilityRecords(setOf(hidden), setOf(removed)), reopened.recovery.value)
-        reopened.restoreAll()
-        assertEquals(SongVisibilityRecords(), SongVisibility(path).recovery.value)
+        assertEquals(SongVisibilityRecords(setOf(selected, hidden), setOf(selected, removed)), reopened.recovery.value)
+        reopened.restoreHidden(null)
+        assertEquals(SongVisibilityRecords(setOf(selected), setOf(selected, removed)), SongVisibility(path).recovery.value)
     }
 
     @Test fun refreshRevisionIsSharedByAllDiscsInTheRequest() {

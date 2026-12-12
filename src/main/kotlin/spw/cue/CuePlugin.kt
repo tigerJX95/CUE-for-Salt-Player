@@ -32,6 +32,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val albumRefresh = AlbumCueRefresh()
         val configChanges = CoroutineChannel<ConfigHelper>(CoroutineChannel.CONFLATED)
+        @Volatile var preferCueLyrics = false
         var configReady = false
         var preparingNativeUi = false
     }
@@ -50,6 +51,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
     private var songCoverHook: AutoCloseable? = null
     private var songPageHook: AutoCloseable? = null
     private var songPage: NativeSongCue? = null
+    private var bookletLink: CueBookletLink? = null
     private var songVisibility by mutableStateOf<SongVisibility?>(null)
     private var songDiagnostics = SongPageDiagnostics()
     private var miniPlayerCue by mutableStateOf<NativeMiniPlayerCue?>(null)
@@ -77,6 +79,10 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
         }
         val session = Session()
         activeSession = session
+        PlaybackProbe.cueLyrics = { media, before ->
+            if (activeSession !== session || before != session.preferCueLyrics) null
+            else CueLyrics.load(media).takeIf { activeSession === session }
+        }
         val manager = WorkshopApi.manager
         if (manager.isPermissionGranted(PluginPermission.KEY_BINDINGS)) {
             try {
@@ -167,6 +173,12 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
                     registerSongs(session)
                     registerPlaybackCover(session)
                     registerMiniPlayer(session)
+                    if (canReadLibrary() && miniPlayerCue != null) {
+                        NativeAlbumPlayback.resolve()?.let { playback ->
+                            bookletLink = CueBookletLink({ activeSession === session && canReadLibrary() },
+                                { miniPlayerCue?.bookletTrack() }, { songPage }, { miniPlayerCue?.bookletPosition(it) }, playback::playFromBooklet).also { it.install() }
+                        }
+                    }
                 } else {
                     showNativeUnavailable(reason)
                 }
@@ -267,7 +279,11 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
                     val options = try {
                         runInterruptible {
                             helper.reload()
-                            helper.get("hideWholeTrack", false) to helper.get("showCueSongs", true)
+                            Triple(
+                                helper.get("hideWholeTrack", false),
+                                helper.get("showCueSongs", true),
+                                helper.get("preferCueLyrics", false)
+                            )
                         }
                     } catch (error: CancellationException) {
                         throw error
@@ -277,9 +293,10 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
                     val initialize = initial
                     initial = false
                     dispatch(session) {
-                        options?.let { (hide, show) ->
+                        options?.let { (hide, show, preferLyrics) ->
                             hideWholeTrack.value = hide
                             showCueSongs.value = show
+                            session.preferCueLyrics = preferLyrics
                         }
                         if (initialize) {
                             songVisibility = visibility
@@ -529,7 +546,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
         session.scope.launch {
             if (activeSession !== session) return@launch
             try {
-                if (entries == null) store.restoreAll() else store.restore(entries)
+                store.restoreHidden(entries)
             } catch (error: Exception) {
                 dispatch(session) {
                     WorkshopApi.ui.toast(error.message ?: "无法恢复分轨", WorkshopApi.Ui.ToastType.Warning)
@@ -588,6 +605,9 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
     override fun stop() {
         val session = activeSession ?: return
         activeSession = null
+        PlaybackProbe.cueLyrics = null
+        bookletLink?.close()
+        bookletLink = null
         PlaybackProbe.clearPlaying()
         nativeIndexReady = false
         session.scope.cancel()

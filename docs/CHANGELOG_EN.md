@@ -2,6 +2,13 @@
 
 [中文](CHANGELOG.md) | [English](CHANGELOG_EN.md)
 
+## v1.1.0 — 2026-12-06
+
+- **Rapid cross-disc selection.** Playback continues from the last selected disc and retains the album’s track order. List loop can return to the first track after the last track.
+- **CUE folder artwork.** Songs looks for local artwork first for whole-file WAV entries with a matching CUE sheet and for their CUE tracks. Album Details can use a shared cover one level above the disc folder even when only one disc matches a CUE sheet. Supports `cover.jpg`, `cover.jpeg`, and capitalization variants up to 32 MiB.
+- **Digital Disc signatures.** Provides the current CUE track’s explicitly credited performer and the CUE album’s artist as separate fields so SPW Digital Disc can match signature images.
+- **Regression checks.** Cover rapid cross-disc selections, folder JPEGs for CUE sources, and the signature metadata used by Digital Disc.
+
 ## v1.0.0 — 2026-12-05
 
 - **Salt Player 1.20.0.** Updated to Workshop API dev25 and Compose Multiplatform 1.13.0 and adopted the host’s SaltUI 3.1.0. Updated the Songs, Artist Songs, Album Details, playback queue, and cover notification bindings.

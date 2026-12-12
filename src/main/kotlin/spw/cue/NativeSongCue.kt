@@ -40,13 +40,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
+import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -81,6 +91,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.awt.EventQueue
 import java.lang.ref.WeakReference
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
@@ -208,6 +219,17 @@ internal class NativeSongCue(
     private val refreshRevision = MutableStateFlow(0L)
     private val pendingRefresh = mutableSetOf<String>()
     private var publication: Publication? = null
+    @Volatile private var bookletSongs: SongGroups? = null
+
+    fun bookletLibraryIds(): List<String>? = bookletSongs?.takeIf { active() && mount.value.enabled }
+        ?.playbackTracks?.map { it.id }
+
+    fun resumeBookletLibrary(id: String, frame: Long?) {
+        val songs = bookletSongs?.takeIf { active() && mount.value.enabled } ?: return
+        val index = CueBookletLink.indexOf(songs.playbackRows, id, frame)
+        if (index >= 0) CueSongOrder.remember(songs.playbackRows, index, active, playVisibleSong(songs))
+    }
+
     private val failedProjection = mutableStateOf<FilterInput?>(null)
     private val locateLayouts = WeakHashMap<LazyListState, MutableStateFlow<LocateLayout?>>()
     @Volatile private var locateBinding: NativeSongLocate? = null
@@ -227,7 +249,46 @@ internal class NativeSongCue(
     fun restoreHiddenSongs(entries: Set<String>?) {
         val store = visibility ?: return
         changeVisibility {
-            if (entries == null) store.restoreAll() else store.restore(entries)
+            store.restoreHidden(entries)
+        }
+    }
+
+    fun restoreImportedTracks(tracks: List<Any>) {
+        val store = visibility ?: return
+        changeVisibility {
+            val removed = store.recovery.value.removedFromLibrary
+            if (removed.isEmpty()) return@changeVisibility
+            val sources = catalogue(tracks).all
+            val audio = sources.map { it.audio }.distinct()
+                .filter { Files.isRegularFile(it) && Files.isReadable(it) }
+            val matches = CueDiscovery.findAll(audio, active = active)
+            val keys = hashSetOf<String>()
+            val rowKeys = hashSetOf<String>()
+            for ((_, id, path) in sources) {
+                for (segment in matches[path]?.sheet?.tracks.orEmpty()) {
+                    if (segment.audio != path) continue
+                    val key = SongVisibility.key(segment)
+                    if (key in removed) {
+                        keys.add(key)
+                        rowKeys.add(cueRowKey(id, segment.number))
+                    }
+                }
+            }
+            if (keys.isNotEmpty() && active()) {
+                clearCueSelection(rowKeys)
+                if (!active()) return@changeVisibility
+                store.restoreRemoved(keys)
+                refreshAlbum(tracks.map(target::id))
+            }
+        }
+    }
+
+    private fun clearCueSelection(rowKeys: Set<String>) {
+        val selection = target.selection ?: return
+        if (!selectionReady || rowKeys.isEmpty()) return
+        // Clear the host selection before a reimport can publish the same row keys again.
+        EventQueue.invokeAndWait {
+            if (selectionReady && active()) selection.deselectCueRows(rowKeys)
         }
     }
 
@@ -242,6 +303,11 @@ internal class NativeSongCue(
         }
     }
     @Volatile private var selectionReady = false
+    private val cueMenuEntries = WeakHashMap<Any, String>()
+    private val keyboardKeys by lazy { NativeSongKeyboardKeys(target.itemBatch) }
+    private val rangeSelection by lazy {
+        target.selection?.let { NativeSongRange.resolve(target.listBuilder, it.stateType) }
+    }
 
     fun startDiagnostics(onUpdated: () -> Unit) {
         stopMount()
@@ -412,6 +478,15 @@ internal class NativeSongCue(
             diagnostics.failed("接入歌曲页定位", error)
             null
         }
+        val importHook = if (visibility == null) null else try {
+            NativeSongImport.install(::restoreImportedTracks)
+        } catch (error: Exception) {
+            diagnostics.failed("接入曲库重新导入", error)
+            null
+        } catch (error: LinkageError) {
+            diagnostics.failed("接入曲库重新导入", error)
+            null
+        }
         val artist = try {
             val binding = ArtistSongTarget.resolve(target.nativeList)
             NativeArtistSongs(
@@ -436,6 +511,7 @@ internal class NativeSongCue(
         previewScope.launch { watchExistingSongState() }
         return AutoCloseable {
             runCatching { artist?.close() }
+            runCatching { importHook?.close() }
             locateBinding = null
             runCatching { locateHook?.close() }
             runCatching { orderedStarts?.close() }
@@ -481,10 +557,14 @@ internal class NativeSongCue(
         // The host can publish its raw groups before the background CUE projection is ready.
         if (failedProjection.value === input || target.groupEntities(input.original) !== groups) return groups
         val previous = synchronized(publishLock) { publication } ?: return groups
-        if (previous.flow !== pageState.value || previous.input.sort != input.sort ||
+        // Two imports can have the same native count but refer to entirely different discs.
+        // Reuse rows (and their selection keys) only for an unchanged source list and CUE revision.
+        if (previous.flow !== pageState.value || previous.revision != refreshRevision.value ||
+            previous.input.sort != input.sort ||
             previous.input.grouped != input.grouped || previous.input.query != input.query ||
             previous.hideWhole != hideWholeTrack() || previous.excluded != visibility?.hidden?.value.orEmpty() ||
-            target.count(previous.input.original) != target.count(input.original)
+            target.count(previous.input.original) != target.count(input.original) ||
+            previous.input.entities != input.entities
         ) return groups
         return target.groupEntities(previous.value)
     }
@@ -608,7 +688,17 @@ internal class NativeSongCue(
     }
 
     private fun installSelection(binding: NativeSongSelection, locate: NativeSongLocate?): AutoCloseable {
-        val menu = binding.guardBatchMenu(target::id)
+        val menu = binding.guardBatchMenu(
+            target::id,
+            { track ->
+                val store = visibility
+                if (store == null || !active()) null else synchronized(cueMenuEntries) {
+                    cueMenuEntries[track]?.takeUnless { it in store.hidden.value }
+                }
+            },
+            { entries -> visibility?.let { hideSelectedEntries(it, entries) } },
+            { entries -> visibility?.let { removeSelectedEntries(it, entries) } }
+        )
         val nativeGroups = WeakHashMap<Any, List<Any>>()
         val setter = binding.groupSetter
         val groups = try {
@@ -624,6 +714,7 @@ internal class NativeSongCue(
                         val layout = locate?.scrollState(selector)?.let(::layoutFor)
                         if (layout?.value?.groups != projected) layout?.value = null
                         if (projected == null) {
+                            binding.state(selector)?.let { rangeSelection?.update(it, null) }
                             nativeGroups.remove(selector)
                         } else {
                             try {
@@ -647,6 +738,7 @@ internal class NativeSongCue(
                 selectionReady = false
                 try {
                     for ((selector, original) in nativeGroups) {
+                        binding.state(selector)?.let { rangeSelection?.update(it, null) }
                         binding.removeHiddenCueKeys(selector, emptySet())
                         setter.invoke(selector, original)
                     }
@@ -727,7 +819,7 @@ internal class NativeSongCue(
         ) return
         if (state != input.original && (!ownsState || current.input.original != input.original)) return
 
-        val projected = inspect(input, hideWhole, apply = true, cached = false, excluded, revision, ownsState)
+        val projected = inspect(input, hideWhole, apply = true, cached = false, excluded, revision)
         synchronized(publishLock) {
             if (!active() || !mount.value.enabled || pageState.value !== flow || latestInput.value !== input ||
                 hideWholeTrack() != hideWhole || visibility?.hidden?.value.orEmpty() != excluded || flow.value !== state ||
@@ -818,7 +910,7 @@ internal class NativeSongCue(
     private fun inspect(
         input: FilterInput, hide: Boolean, apply: Boolean, cached: Boolean,
         excluded: Set<String> = visibility?.hidden?.value.orEmpty(),
-        revision: Long = refreshRevision.value, ownsState: Boolean = false
+        revision: Long = refreshRevision.value
     ): Any? {
         if (!active() || !diagnosing || latestInput.value !== input || mount.value.enabled != apply) return null
         return try {
@@ -835,7 +927,12 @@ internal class NativeSongCue(
             }
             diagnostics.scanned(library.catalogue.all.size, library.matchedSources, library.matchedTracks, library.songs.size)
             if (!active()) return null
-            if (library.songs.isEmpty()) return input.original.takeIf { ownsState }
+            if (library.songs.isEmpty()) {
+                if (latestInput.value === input) bookletSongs = null
+                // A successful empty/native-only scan retires any older publication, even
+                // when the host has already replaced it with its own raw state.
+                return input.original
+            }
             val removedKeys = visibility?.recovery?.value?.removedFromLibrary.orEmpty()
             var hidden = 0
             var removed = 0
@@ -860,6 +957,14 @@ internal class NativeSongCue(
                 callbackCheck.remove()
             }
             val groups = remap(preview, library.songs)
+            if (apply && active() && latestInput.value === input) {
+                val full = if (input.query.isBlank()) groups else {
+                    callbackCheck.set(CallbackCheck())
+                    try { remap(target.filterTracks(expanded, input.sort, input.grouped, ""), library.songs) }
+                    finally { callbackCheck.remove() }
+                }
+                if (latestInput.value === input && refreshRevision.value == revision) bookletSongs = full
+            }
             val count = target.count(preview)
             val rows = groups.entries.sumOf { it.rows.size }
             check(count == rows) { "歌曲页原生计数与列表计划不一致（$count / $rows）" }
@@ -977,11 +1082,12 @@ internal class NativeSongCue(
         val split = buildList {
             for (segment in segments) {
                 val window = CuePlaybackWindow.from(segment, fileDuration) ?: continue
-                val key = "$CUE_SONG_KEY_PREFIX${id.length}:$id:${segment.number}"
+                val key = cueRowKey(id, segment.number)
                 if (key in originalIds || key in songs) continue
                 val artist = segment.performer ?: sourceArtist.orEmpty()
                 val row = target.trackForFilter(entity, key, segment, artist, window.durationMs)
                 val song = Song(key, SongVisibility.key(segment), source, segment, artist, wholeArtist, album, artwork, fileDuration, window.durationMs)
+                synchronized(cueMenuEntries) { cueMenuEntries[row] = song.visibilityKey }
                 add(ProjectedTrack(row, song))
                 songs[key] = song
             }
@@ -1105,6 +1211,9 @@ internal class NativeSongCue(
             runCatching { locateBinding?.scrollState(selector) }.getOrNull()
         }
         try {
+            val selectionState = selection?.state(selector)
+            if (groups != null && selectionState != null) selection.rememberProjectedState(selectionState)
+            val listFocus = call.args.filterIsInstance<FocusRequester>().singleOrNull().takeIf { selectionState != null }
             val plans = groups?.entries ?: (candidate as? List<*>)
                 ?.takeUnless { it is SongGroups || it is RenderingGroups }?.let(::unprojectedCoverRows)
             if (groups == null) {
@@ -1117,7 +1226,9 @@ internal class NativeSongCue(
             val scope = call.args.lastOrNull() ?: return
             val entries = mutableListOf<ScopeCall>()
             val scopeType = target.listBuilder.parameterTypes.last()
-            val selectionState = selection?.state(selector)
+            val menuRequest = if (groups != null && selection != null && selector != null) {
+                selection.cueMenuRequest(target.listBuilder, call.args, selector)
+            } else null
             var capturing = true
             val proxy = Proxy.newProxyInstance(scopeType.classLoader, arrayOf(scopeType)) { _, method, args ->
                 val values = args ?: emptyArray<Any?>()
@@ -1143,7 +1254,7 @@ internal class NativeSongCue(
                 if (entry.method == target.itemBatch) {
                     val items = plans.getOrNull(group++) ?: error("歌曲列表批次与分组不匹配")
                     check(entry.args.first() == items.nativeCount) { "歌曲列表曲目数量不匹配" }
-                    ScopeCall(entry.method, withCueRows(entry.args, items.rows, groups, selection, selectionState))
+                    ScopeCall(entry.method, withCueRows(entry.args, items.rows, groups, selection, selectionState, menuRequest, listFocus))
                 } else entry
             }
             check(group == plans.size) { "歌曲列表批次缺失" }
@@ -1151,6 +1262,10 @@ internal class NativeSongCue(
             call.setResult(result)
             for (entry in render) invoke(entry.method, scope, entry.args)
             if (groups != null) {
+                if (selectionState != null) {
+                    val rows = if (groups.cueKeys.isEmpty()) null else keyboardKeys.include(scope, groups.cueKeys)
+                    rangeSelection?.update(selectionState, rows)
+                }
                 locateState?.let { publishLocateLayout(it, groups, render) }
                 diagnostics.submitted(plans.sumOf { it.rows.size })
             }
@@ -1193,7 +1308,7 @@ internal class NativeSongCue(
     @Suppress("UNCHECKED_CAST")
     private fun withCueRows(
         original: Array<Any?>, rows: List<RowPlan>, groups: SongGroups?,
-        selection: NativeSongSelection?, selectionState: Any?
+        selection: NativeSongSelection?, selectionState: Any?, menuRequest: NativeCueMenuRequest?, listFocus: FocusRequester?
     ): Array<Any?> {
         if (rows.all { it is RowPlan.Original && it.artwork == null && it.unprojectedWave == null }) return original
         val key = original[1] as (Int) -> Any?
@@ -1238,7 +1353,7 @@ internal class NativeSongCue(
                         }
                     }
                 }
-                is RowPlan.Cue -> SongRowMenu(row.song, selection, selectionState, checkNotNull(groups))
+                is RowPlan.Cue -> SongRowMenu(row.song, selection, selectionState, checkNotNull(groups), menuRequest, listFocus)
             }
         }
         return arrayOf(rows.size, rowKey, rowType, rowFlag, rowOverlay, rowContent)
@@ -1260,20 +1375,26 @@ internal class NativeSongCue(
     }
 
     @Composable
-    private fun SongRowMenu(song: Song, selection: NativeSongSelection?, selectionState: Any?, groups: SongGroups) {
+    private fun SongRowMenu(
+        song: Song, selection: NativeSongSelection?, selectionState: Any?, groups: SongGroups,
+        menuRequest: NativeCueMenuRequest?, listFocus: FocusRequester?
+    ) {
+        val focusOnPress = Modifier.cueSongListFocus(listFocus, active) { shift ->
+            selectionReady && selectionState != null && rangeSelection?.press(selectionState, song.key, shift) == true
+        }
         val store = visibility
         if (store == null) {
-            SongRow(song, selection, selectionState, groups)
+            SongRow(song, selection, selectionState, groups, focusOnPress)
         } else {
             val items = CueRemoval.menu(
                 { changeVisibility { store.hide(song.visibilityKey) } },
-                { changeVisibility { store.remove(song.visibilityKey) } },
+                { removeSelectedEntries(store, setOf(song.visibilityKey)) },
                 { selectedRemovalEntries(selection, selectionState, groups.selectionEntries) },
                 { removeSelectedEntries(store, it) },
                 { hideSelectedEntries(store, it) }
             )
-            SongContextMenu(items) {
-                SongRow(song, selection, selectionState, groups)
+            SongContextMenu(items, song.key, menuRequest) { input ->
+                SongRow(song, selection, selectionState, groups, focusOnPress.then(input))
             }
         }
     }
@@ -1284,8 +1405,13 @@ internal class NativeSongCue(
         return CueRemoval.selectedEntries(entries, selection.keys(state), store)
     }
 
-    private fun removeSelectedEntries(store: SongVisibility, entries: Set<String>) =
-        changeVisibility { store.remove(entries) }
+    private fun removeSelectedEntries(store: SongVisibility, entries: Set<String>) = changeVisibility {
+        val rowKeys = synchronized(cueMenuEntries) {
+            cueMenuEntries.entries.filter { it.value in entries }.mapTo(hashSetOf()) { target.id(it.key) }
+        }
+        store.remove(entries)
+        clearCueSelection(rowKeys)
+    }
 
     private fun hideSelectedEntries(store: SongVisibility, entries: Set<String>) =
         changeVisibility { store.hide(entries) }
@@ -1297,7 +1423,10 @@ internal class NativeSongCue(
     }
 
     @Composable
-    private fun SongRow(song: Song, selection: NativeSongSelection?, selectionState: Any?, groups: SongGroups) {
+    private fun SongRow(
+        song: Song, selection: NativeSongSelection?, selectionState: Any?, groups: SongGroups,
+        input: Modifier = Modifier
+    ) {
         var seeking by remember(song.key) { mutableStateOf(false) }
         val scope = rememberCoroutineScope()
         val hostTheme = nativeSongRowTheme()
@@ -1347,7 +1476,7 @@ internal class NativeSongCue(
             }
         }
         Row(
-            Modifier.fillMaxWidth().onSizeChanged { size ->
+            Modifier.fillMaxWidth().then(input).onSizeChanged { size ->
                 if (size.width > 0 && size.height > 0) {
                     diagnostics.laidOutCue(song.track.number, song.track.title, size.height)
                 }
@@ -1434,6 +1563,22 @@ internal class NativeSongCue(
     }
 }
 
+private fun cueRowKey(sourceId: String, number: Int): String =
+    "$CUE_SONG_KEY_PREFIX${sourceId.length}:$sourceId:$number"
+
+@OptIn(ExperimentalComposeUiApi::class)
+internal fun Modifier.cueSongListFocus(
+    requester: FocusRequester?, active: () -> Boolean, select: (Boolean) -> Boolean
+): Modifier = onPointerEvent(PointerEventType.Press, PointerEventPass.Initial) { event ->
+    if (!active()) return@onPointerEvent
+    requester?.requestFocus()
+    if (!event.buttons.isPrimaryPressed || event.buttons.isSecondaryPressed) return@onPointerEvent
+    val down = event.changes.firstOrNull { it.type == PointerType.Mouse && it.changedToDown() }
+        ?: return@onPointerEvent
+    // Consume before combinedClickable and the checkbox see the press, even if Shift is
+    // released before the mouse button or before double-click detection completes.
+    if (select(event.keyboardModifiers.isShiftPressed)) down.consume()
+}
 
 internal fun Modifier.cueSongRowInput(
     checked: Boolean, selectionColor: Color, interactionSource: MutableInteractionSource, enabled: Boolean, play: () -> Unit
