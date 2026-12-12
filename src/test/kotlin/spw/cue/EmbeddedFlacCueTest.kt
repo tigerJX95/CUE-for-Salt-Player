@@ -1,5 +1,6 @@
 package spw.cue
 
+import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint.MediaItem
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.nio.ByteBuffer
@@ -57,6 +58,18 @@ class EmbeddedFlacCueTest {
         assertNull(CueDiscovery.find(audio))
         Files.write(audio, flac(5 to binaryCue().copyOf(410), 4 to comments("CUESHEET=${textCue()}")))
         assertEquals("序曲", CueDiscovery.find(audio)!!.sheet.tracks.first().title)
+    }
+
+    @Test fun timedSidecarsAlsoWorkWithBothEmbeddedRepresentations() {
+        val audio = folder.root.toPath().resolve("album.flac")
+        Files.writeString(audio.resolveSibling("album.02.lrc"), "[00:00.100]第二轨")
+        val media = MediaItem("", "", "", "", audio.toString())
+
+        Files.write(audio, flac(4 to comments("CUESHEET=" + textCue())))
+        assertEquals("[00:01.100]第二轨", CueLyrics.load(media))
+
+        Files.write(audio, flac(5 to binaryCue()))
+        assertEquals("[00:01.223]第二轨\n[00:03.000]", CueLyrics.load(media))
     }
 
     private fun textCue(file: String = "album.flac") = """

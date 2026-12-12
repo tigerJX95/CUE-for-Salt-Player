@@ -17,6 +17,13 @@
           "title": "识别 CUE 后隐藏整轨",
           "summary": "在专辑页和已启用 CUE 分轨的歌曲页隐藏对应整轨，修改后自动更新。",
           "default_value": false
+        },
+        {
+          "key": "preferCueLyrics",
+          "type": "switch",
+          "title": "优先使用 CUE 分轨歌词",
+          "summary": "有匹配的分轨 .lrc 时，下一次加载整轨歌词会优先使用这些文件。关闭时仅在椒盐未找到歌词时补充。",
+          "default_value": false
         }
       ]
     }

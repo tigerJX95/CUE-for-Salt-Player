@@ -3,13 +3,10 @@ package spw.cue
 import java.nio.file.Path
 
 internal enum class CueTrackStatusFilter(val label: String) {
-    All("全部"), Hidden("已隐藏"), Removed("已移除");
+    All("全部"), Hidden("已隐藏");
 
-    fun includes(key: String, records: SongVisibilityRecords): Boolean = when (this) {
-        All -> true
-        Hidden -> key in records.hiddenInSongs
-        Removed -> key in records.removedFromLibrary
-    }
+    fun includes(key: String, records: SongVisibilityRecords): Boolean =
+        key !in records.removedFromLibrary && (this == All || key in records.hiddenInSongs)
 }
 
 internal sealed interface CueWindowRow {
@@ -25,15 +22,17 @@ internal fun filterManagedCueTracks(
 
 /** Disc numbers come from the whole sheet, so filtering never renumbers the remaining discs. */
 internal fun cueWindowRows(
-    tracks: List<CueTrack>, keys: List<String>, visible: List<IndexedValue<CueTrack>>
+    tracks: List<CueTrack>, keys: List<String>, visible: List<IndexedValue<CueTrack>>,
+    removedKeys: Set<String> = emptySet()
 ): List<CueWindowRow> {
-    val discs = tracks.groupingBy { it.audio }.eachCount()
+    val discs = tracks.map { it.audio }.distinct()
+    val totals = tracks.withIndex().filter { keys[it.index] !in removedKeys }.groupingBy { it.value.audio }.eachCount()
     val grouped = visible.groupBy { it.value.audio }
     return buildList {
-        discs.entries.forEachIndexed { discIndex, (audio, count) ->
+        discs.forEachIndexed { discIndex, audio ->
             val matches = grouped[audio].orEmpty()
             if (matches.isEmpty()) return@forEachIndexed
-            if (discs.size > 1) add(CueWindowRow.Disc(audio, discIndex + 1, matches.size, count))
+            if (discs.size > 1) add(CueWindowRow.Disc(audio, discIndex + 1, matches.size, totals.getValue(audio)))
             matches.forEach { add(CueWindowRow.Track(it.index, it.value, keys[it.index])) }
         }
     }
@@ -52,7 +51,7 @@ internal fun cueRecoveryPlan(
     checked: Set<String>, visible: List<IndexedValue<CueTrack>>, keys: List<String>, records: SongVisibilityRecords
 ): CueRecoveryPlan {
     val recoverable = visible.mapNotNullTo(linkedSetOf()) {
-        keys[it.index].takeIf { key -> records.label(key) != null }
+        keys[it.index].takeIf { key -> CueTrackStatusFilter.Hidden.includes(key, records) }
     }
     return CueRecoveryPlan(recoverable.filterTo(linkedSetOf()) { it in checked }, recoverable)
 }

@@ -62,16 +62,12 @@ internal class SongVisibility(path: Path) {
 
     fun remove(entries: Set<String>) = update { it.copy(removedFromLibrary = it.removedFromLibrary + entries) }
 
-    fun restoreAll() = restoreMatching(null)
+    fun restoreRemoved(entries: Set<String>) =
+        update { it.copy(removedFromLibrary = it.removedFromLibrary - entries) }
 
-    fun restore(entries: Set<String>) {
-        if (entries.isNotEmpty()) restoreMatching(entries)
-    }
-
-    private fun restoreMatching(entries: Set<String>?) = update { current ->
-        if (entries == null) SongVisibilityRecords() else SongVisibilityRecords(
-            current.hiddenInSongs - entries, current.removedFromLibrary - entries
-        )
+    fun restoreHidden(entries: Set<String>?) = update { current ->
+        val requested = entries ?: current.hiddenInSongs
+        current.copy(hiddenInSongs = current.hiddenInSongs - (requested - current.removedFromLibrary))
     }
 
     fun refresh() {

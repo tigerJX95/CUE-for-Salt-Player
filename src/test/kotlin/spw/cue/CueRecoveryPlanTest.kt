@@ -21,27 +21,27 @@ class CueRecoveryPlanTest {
     @Test fun noCheckboxSelectionNeverBecomesOneHighlightedTrack() {
         val plan = cueRecoveryPlan(emptySet(), visible, keys, records)
         assertTrue(plan.checked.isEmpty())
-        assertEquals(setOf(keys[0], keys[1]), plan.visible)
+        assertEquals(setOf(keys[0]), plan.visible)
     }
 
-    @Test fun checkedHiddenAndRemovedTracksHaveTheSameCountAndOperationScope() {
+    @Test fun checkedRecoveryCountsOnlyHiddenTracks() {
         val plan = cueRecoveryPlan(keys.toSet(), visible, keys, records)
-        assertEquals(setOf(keys[0], keys[1]), plan.checked)
-        assertEquals(2, plan.checked.size)
+        assertEquals(setOf(keys[0]), plan.checked)
+        assertEquals(1, plan.checked.size)
         assertEquals(plan.checked, cueRecoveryKeys(keys.toSet(), visible, keys, records))
     }
 
     @Test fun unaffectedOrOffscreenChecksNeverFallBackToAnotherTrack() {
         val plan = cueRecoveryPlan(setOf(keys[2], keys[3]), visible, keys, records)
         assertTrue(plan.checked.isEmpty())
-        assertEquals(2, plan.visible.size)
+        assertEquals(1, plan.visible.size)
     }
 
     @Test fun searchAndStateFilterRestrictBothRecoveryActions() {
-        val filtered = filterManagedCueTracks(tracks, keys, "Removed", CueTrackStatusFilter.Removed, records)
+        val filtered = filterManagedCueTracks(tracks, keys, "Removed", CueTrackStatusFilter.Hidden, records)
         val plan = cueRecoveryPlan(keys.toSet(), filtered, keys, records)
-        assertEquals(setOf(keys[1]), plan.checked)
-        assertEquals(setOf(keys[1]), plan.visible)
+        assertTrue(plan.checked.isEmpty())
+        assertTrue(plan.visible.isEmpty())
         assertTrue(cueRecoveryPlan(keys.toSet(), emptyList(), keys, records).visible.isEmpty())
     }
 
@@ -51,11 +51,13 @@ class CueRecoveryPlanTest {
         store.hide(setOf(keys[0], keys[3]))
         store.remove(setOf(keys[0], keys[1]))
         val plan = cueRecoveryPlan(setOf(keys[0], keys[1]), visible, keys, store.recovery.value)
-        store.restore(plan.checked)
+        store.restoreHidden(plan.checked)
         val saved = SongVisibility(path).recovery.value
-        assertEquals(setOf(keys[3]), saved.hiddenInSongs)
-        assertTrue(saved.removedFromLibrary.isEmpty())
+        assertEquals(setOf(keys[0], keys[3]), saved.hiddenInSongs)
+        assertEquals(setOf(keys[0], keys[1]), saved.removedFromLibrary)
         assertEquals(0, cueRecoveryPlan(keys.toSet(), visible, keys, saved).checked.size)
+        store.restoreRemoved(setOf(keys[0]))
+        assertEquals(setOf(keys[0]), cueRecoveryPlan(keys.toSet(), visible, keys, store.recovery.value).checked)
     }
 
     @Test fun restoreCurrentResultsNeverRestoresHiddenTracksFromOtherSources() {
@@ -64,10 +66,10 @@ class CueRecoveryPlanTest {
         store.hide(setOf(keys[0], keys[3]))
         store.remove(setOf(keys[1], keys[3]))
         val plan = cueRecoveryPlan(emptySet(), visible, keys, store.recovery.value)
-        assertEquals(2, plan.visible.size)
-        store.restore(plan.visible)
+        assertEquals(1, plan.visible.size)
+        store.restoreHidden(plan.visible)
         val saved = SongVisibility(path).recovery.value
         assertEquals(setOf(keys[3]), saved.hiddenInSongs)
-        assertEquals(setOf(keys[3]), saved.removedFromLibrary)
+        assertEquals(setOf(keys[1], keys[3]), saved.removedFromLibrary)
     }
 }

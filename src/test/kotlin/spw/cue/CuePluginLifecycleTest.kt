@@ -1,6 +1,7 @@
 package spw.cue
 
 import com.xuncorp.spw.workshop.api.Channel
+import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint.MediaItem
 import com.xuncorp.spw.workshop.api.KeyBindingManager
 import com.xuncorp.spw.workshop.api.PluginContext
 import com.xuncorp.spw.workshop.api.PluginPermission
@@ -12,16 +13,22 @@ import com.xuncorp.spw.workshop.api.config.ConfigHelper
 import com.xuncorp.spw.workshop.api.config.ConfigManager
 import com.xuncorp.spw.workshop.api.hook.HookRegistrar
 import java.nio.file.Path
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.function.Consumer
 import javax.swing.SwingUtilities
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 @OptIn(UnstableSpwWorkshopApi::class)
 class CuePluginLifecycleTest {
+    @get:Rule val folder = TemporaryFolder()
+
     @Test fun deniedLibraryDoesNotDisableShortcutRegistration() {
         val host = Host(keyGranted = true)
         val plugin = plugin(host)
@@ -75,6 +82,44 @@ class CuePluginLifecycleTest {
         }
         assertEquals(0, host.keys)
         assertEquals(1, host.toasts)
+    }
+
+    @Test fun suppliesNativeLyricsOnlyInTheSelectedLoadPhaseAndOnlyWhileEnabled() {
+        val audio = folder.newFile("Audio.wav").toPath()
+        Files.writeString(audio.resolveSibling("Audio.cue"), """
+            FILE "Audio.wav" WAVE
+            TRACK 01 AUDIO
+              TITLE "Song"
+              INDEX 01 00:00:00
+        """.trimIndent())
+        Files.writeString(audio.resolveSibling("Artist - 01. Song.lrc"), "[00:01]Line")
+        val media = MediaItem("", "", "", "", audio.toString())
+        val callbacks = PlaybackProbe()
+        for (prefer in listOf(false, true)) {
+            val host = Host(keyGranted = false)
+            host.first.preferCueLyrics = prefer
+            host.releaseFirstLookup.countDown()
+            val plugin = plugin(host)
+            SwingUtilities.invokeAndWait(plugin::start)
+            try {
+                val output = "[00:01.000]Line"
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                if (prefer) {
+                    while (callbacks.onBeforeLoadLyrics(media) == null && System.nanoTime() < deadline) {
+                        Thread.sleep(10)
+                    }
+                    assertEquals(output, callbacks.onBeforeLoadLyrics(media))
+                    assertNull(callbacks.onAfterLoadLyrics(media))
+                } else {
+                    assertNull(callbacks.onBeforeLoadLyrics(media))
+                    assertEquals(output, callbacks.onAfterLoadLyrics(media))
+                }
+            } finally {
+                SwingUtilities.invokeAndWait(plugin::stop)
+            }
+            assertNull(callbacks.onBeforeLoadLyrics(media))
+            assertNull(callbacks.onAfterLoadLyrics(media))
+        }
     }
 
     @Test fun initialPlaybackQueryDoesNotOverrideANewerCallback() {
@@ -169,6 +214,7 @@ class CuePluginLifecycleTest {
     private class Config(private val registered: CountDownLatch? = null) : ConfigManager, ConfigHelper {
         var added = 0
         var removed = 0
+        var preferCueLyrics = false
         override fun getConfig() = this
         override fun getConfig(fileName: String) = this
         override fun addConfigChangeListener(listener: Consumer<ConfigHelper>) =
@@ -179,7 +225,9 @@ class CuePluginLifecycleTest {
             registered?.countDown()
         }
         override fun removeConfigChangeListener(listener: Consumer<ConfigHelper>) { removed++ }
-        override fun <T> get(key: String, defaultValue: T) = defaultValue
+        @Suppress("UNCHECKED_CAST")
+        override fun <T> get(key: String, defaultValue: T): T =
+            if (key == "preferCueLyrics") preferCueLyrics as T else defaultValue
         override fun set(key: String, value: Any) = error("Unexpected configuration write")
         override fun save() = false
         override fun reload() = true

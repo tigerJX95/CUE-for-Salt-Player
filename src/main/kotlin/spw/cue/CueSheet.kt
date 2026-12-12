@@ -54,12 +54,14 @@ internal object CueParser {
         require(Files.isRegularFile(cue)) { "请选择普通 CUE 文件" }
         val bytes = Files.newInputStream(cue).use { it.readNBytes(MAX_BYTES + 1) }
         require(bytes.size <= MAX_BYTES) { "CUE 文件超过 1 MiB" }
-        val (encoding, source) = decode(bytes)
+        val (encoding, source) = requireNotNull(decodeLocalText(bytes)) {
+            "无法解码 CUE。请使用 UTF-8、GBK 或带 BOM 的 UTF-16"
+        }
         require('\u0000' !in source) { "文件包含 NUL，请检查 CUE 编码" }
         return parse(cue, encoding, source)
     }
 
-    private fun decode(bytes: ByteArray): Pair<String, String> {
+    internal fun decodeLocalText(bytes: ByteArray): Pair<String, String>? {
         fun starts(vararg prefix: Int) =
             bytes.size >= prefix.size && prefix.indices.all { bytes[it].toInt() and 255 == prefix[it] }
         fun readAs(charset: Charset, offset: Int) =
@@ -77,7 +79,7 @@ internal object CueParser {
                 }
             }
         } catch (_: CharacterCodingException) {
-            throw IllegalArgumentException("无法解码 CUE。请使用 UTF-8、GBK 或带 BOM 的 UTF-16")
+            return null
         }
     }
 

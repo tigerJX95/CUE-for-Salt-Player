@@ -63,6 +63,8 @@ internal class NativeMiniPlayerCue(
     @Volatile private var timeStatus = "等待注册"
     @Volatile private var progressStatus = "等待注册"
     @Volatile private var taskbarProgressStatus = ""
+    @Volatile private var mediaStatus = ""
+    private var windowsMedia: WindowsCueMedia? = null
     @Volatile private var rowStatus = "等待注册"
     @Volatile private var albumAccentStatus = "等待绑定"
     @Volatile private var playbackStatus = "跟踪当前分轨"
@@ -115,6 +117,7 @@ internal class NativeMiniPlayerCue(
         }
         if (System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)) {
             taskbarProgressStatus = " · 任务栏进度 " + installPresentation(::installTaskbarProgress)
+            mediaStatus = " · Windows 锁屏 " + installPresentation(::installWindowsMedia)
         }
         rowStatus = installPresentation {
             val row = HostAlbumRow()
@@ -180,7 +183,40 @@ internal class NativeMiniPlayerCue(
     }
 
     private fun publishStatus() =
-        report("$playbackStatus · 切换 $navigationStatus · 标题 $titleStatus · 时间行 $timeStatus · 进度 $progressStatus · 整轨行 $rowStatus · 强调色 $albumAccentStatus · 队列 $shuffleStatus$taskbarProgressStatus")
+        report("$playbackStatus · 切换 $navigationStatus · 标题 $titleStatus · 时间行 $timeStatus · 进度 $progressStatus · 整轨行 $rowStatus · 强调色 $albumAccentStatus · 队列 $shuffleStatus$taskbarProgressStatus$mediaStatus")
+
+    private fun installWindowsMedia(): AutoCloseable {
+        val media = WindowsCueMedia()
+        val hook = media.install({
+            val match = display.value?.takeIf { followsCue(it.item) }
+            match?.let { host.title(it.item).orEmpty() to it.track }
+        }, ::reportMedia)
+        windowsMedia = media
+        scope.launch {
+            var lastItem: Any? = null
+            display.collectLatest { match ->
+                // Restore the host title if the user picks the whole file in the same queue.
+                val item = match?.item ?: lastItem
+                lastItem = match?.item
+                if (item == null || !active() || host.current.value !== item) return@collectLatest
+                try {
+                    media.refresh(item)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    reportMedia("刷新失败（${error.cause?.javaClass?.simpleName ?: error.javaClass.simpleName}）")
+                } catch (error: LinkageError) {
+                    reportMedia("宿主签名不匹配（${error.javaClass.simpleName}）")
+                }
+            }
+        }
+        return hook
+    }
+
+    private fun reportMedia(message: String) {
+        mediaStatus = " · Windows 锁屏 $message"
+        publishStatus()
+    }
 
     private fun installTaskbarProgress(): AutoCloseable {
         val method = HostTaskbarProgress.resolve()
@@ -206,17 +242,20 @@ internal class NativeMiniPlayerCue(
                 if (!active() || call.isOriginalSkipped || shuffle?.randomMode() == true ||
                     shuffle?.ownsOrderedNavigation() == true) return@before
                 val match = display.value?.takeIf { followsCue(it.item) } ?: return@before
-                if (!stack.walk { frames -> frames.limit(28).anyMatch { it.className == caller.name } }) return@before
+                val manual = stack.walk { frames ->
+                    frames.limit(48).anyMatch { isCueNavigationCaller(it.className, caller.name) }
+                }
+                if (!manual) return@before
                 val progress = host.progress.value ?: return@before
                 val position = host.position.invoke(progress) as Long
                 val duration = host.duration.invoke(progress) as Long
                 val current = cueTrackAt(match.tracks, position, duration) ?: return@before
                 val target = adjacentCueTrack(match.tracks, current, duration, step, removed())
                 if (host.current.value !== match.item) return@before
-                if (target != null) call.setResult(null)
                 try {
                     if (target != null) {
                         WorkshopApi.playback.seekTo(target.startMs)
+                        call.setResult(null)
                         navigationStatus = "已跳转第 ${target.number} 轨"
                     } else {
                         val crossed = CueAlbumSequence.step(current, step) ?: return@before
@@ -348,6 +387,14 @@ internal class NativeMiniPlayerCue(
             runCatching { text.updateVisibleLabel(item, Role.ARTIST, artist) }
         }
     }
+
+    fun bookletPosition(id: String): Long? {
+        val item = host.current.value ?: return null
+        if (host.id.invoke(item) != id) return null
+        return host.progress.value?.let { host.position.invoke(it) as Long }
+    }
+
+    fun bookletTrack(): CueTrack? = display.value?.takeIf { followsCue(it.item) }?.track
 
     @Composable
     fun currentTrack(): CueTrack? = currentDisplay()?.track
@@ -527,6 +574,10 @@ internal class NativeMiniPlayerCue(
         EventQueue.invokeLater { textBinding?.restoreVisibleLabels() }
         for (hook in hooks.asReversed()) runCatching { hook.close() }
         hooks.clear()
+        if (display.value?.item?.let { host.current.value === it } == true) {
+            runCatching { windowsMedia?.restore() }
+        }
+        windowsMedia = null
     }
 
     private data class TrackProgress(val track: CueTrack, val window: CuePlaybackWindow, val position: Long)

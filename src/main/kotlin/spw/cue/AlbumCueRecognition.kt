@@ -17,6 +17,7 @@ internal fun describeAlbumCueRecognition(
     sources: List<AlbumCueRecognitionSource>, records: SongVisibilityRecords, showCueSongs: Boolean
 ): AlbumCueRecognition {
     val recoveryKeys = linkedSetOf<String>()
+    var hasRemoved = false
     val text = buildString {
         appendLine("专辑 CUE 识别")
         if (sources.isEmpty()) {
@@ -55,20 +56,22 @@ internal fun describeAlbumCueRecognition(
                     val validTime = CuePlaybackWindow.from(track, source.durationMs) != null
                     if (isHidden && !isRemoved) hidden++
                     if (isRemoved) removed++
-                    if (isHidden || isRemoved) recoveryKeys.add(key)
+                    if (isHidden && !isRemoved) recoveryKeys.add(key)
                     if (!validTime) invalidTime++
                     if (validTime && !isHidden && !isRemoved) availableInSongs++
                 }
                 val inSongs = if (showCueSongs && source.readable) availableInSongs else 0
                 appendLine("解析 ${source.tracks.size} 轨 · 专辑页 ${source.tracks.size - removed} 轨 · 歌曲页可显示 $inSongs 轨")
                 if (hidden > 0 || removed > 0) appendLine("仅从歌曲页隐藏 $hidden 轨 · 已移除 $removed 轨")
+                hasRemoved = hasRemoved || removed > 0
                 if (invalidTime > 0) appendLine("$invalidTime 轨起点超出整轨时长，或曲库缺少有效时长。")
                 if (!source.readable) appendLine("音频不存在或不可读取，歌曲页无法展开这些分轨。")
             }
             if (recoveryKeys.isNotEmpty()) {
                 appendLine()
-                append("可用「恢复本专辑」恢复 ${recoveryKeys.size} 轨。")
+                appendLine("可用「恢复本专辑」解除 ${recoveryKeys.size} 轨的隐藏。")
             }
+            if (hasRemoved) appendLine("重新将对应的整轨音频导入曲库，即可重新显示已移除的分轨。")
         }
     }.trimEnd()
     return AlbumCueRecognition(text, recoveryKeys)

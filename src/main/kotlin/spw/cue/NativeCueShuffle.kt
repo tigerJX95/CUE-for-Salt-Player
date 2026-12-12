@@ -251,8 +251,13 @@ internal class NativeCueShuffle(
         audio: Path? = item?.let { LibraryProbe.localPath(host.path.invoke(it) as? String) }
     ): CueSongOrder.Cursor? = item?.let { CueSongOrder.current(mode, host.id.invoke(it) as? String, audio) }
 
-    private fun isWholeFile(item: Any?): Boolean =
-        item != null && CueSongOrder.isWholeFile(host.id.invoke(item) as? String)
+    private fun isWholeFile(item: Any?): Boolean {
+        if (item == null || !CueSongOrder.isWholeFile(host.id.invoke(item) as? String)) return false
+        val indexed = pool ?: return true
+        val audio = LibraryProbe.localPath(host.path.invoke(item) as? String) ?: return true
+        // An explicitly selected CUE image plays in full. An ordinary song can shuffle to any visible segment.
+        return audio in indexed.timelines
+    }
 
     private fun advanceOrdered(
         cursor: CueSongOrder.Cursor, mode: String?, direction: Int,

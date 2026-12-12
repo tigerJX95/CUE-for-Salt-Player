@@ -33,7 +33,7 @@ class SongVisibilityAccumulationTest {
         second.remove(keys[1])
         first.remove(keys[2])
         assertEquals(keys.toSet(), second.recovery.value.removedFromLibrary)
-        assertEquals(3, filterManagedCueTracks(tracks, keys, "", CueTrackStatusFilter.Removed, second.recovery.value).size)
+        assertTrue(filterManagedCueTracks(tracks, keys, "", CueTrackStatusFilter.All, second.recovery.value).isEmpty())
     }
 
     @Test fun restoringOneTrackMustNotResurrectOrOverwriteOtherRecords() {
@@ -42,20 +42,23 @@ class SongVisibilityAccumulationTest {
         val second = SongVisibility(path)
         first.hide(keys.toSet())
         second.remove(keys.toSet())
-        second.restore(setOf(keys[0]))
+        second.restoreHidden(setOf(keys[0]))
         first.hide(keys[1])
-        assertEquals(keys.drop(1).toSet(), first.recovery.value.hiddenInSongs)
-        assertEquals(keys.drop(1).toSet(), first.recovery.value.removedFromLibrary)
+        assertEquals(keys.toSet(), first.recovery.value.hiddenInSongs)
+        assertEquals(keys.toSet(), first.recovery.value.removedFromLibrary)
         assertEquals(first.recovery.value, second.recovery.value)
     }
 
-    @Test fun oneStoreSequentialActionsKeepEveryTrackVisibleInTheRecoveryFilters() {
+    @Test fun removedTracksStayOutOfAllManagementFiltersAfterReopening() {
         val path = temp.root.toPath().resolve("song-visibility.txt")
         val store = SongVisibility(path)
         keys.forEach(store::hide)
         keys.forEach(store::remove)
-        assertEquals(3, filterManagedCueTracks(tracks, keys, "", CueTrackStatusFilter.Hidden, store.recovery.value).size)
-        assertEquals(3, filterManagedCueTracks(tracks, keys, "", CueTrackStatusFilter.Removed, store.recovery.value).size)
+        val reopened = SongVisibility(temp.root.toPath().resolve("song-visibility.txt"))
+        assertEquals(keys.toSet(), reopened.recovery.value.removedFromLibrary)
+        CueTrackStatusFilter.entries.forEach { filter ->
+            assertTrue(filterManagedCueTracks(tracks, keys, "", filter, reopened.recovery.value).isEmpty())
+        }
     }
 
     @Test fun reloadingExternalRecordsUpdatesAllOpenViewsBeforeTheNextWrite() {

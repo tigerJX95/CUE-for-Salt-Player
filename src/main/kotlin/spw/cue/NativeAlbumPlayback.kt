@@ -33,6 +33,10 @@ internal class NativeAlbumPlayback private constructor(
         playAt(librarySource(track), position, switchSource = true) { context.map(::librarySource) }
     }
 
+    fun playFromBooklet(track: MediaItem, position: Long, switchSource: Boolean, replace: Boolean, items: List<MediaItem>) {
+        playAt(librarySource(track), position, switchSource, replace) { items.map(::librarySource) }
+    }
+
     private fun nativeSource(track: AlbumHookTarget.Track): CuePlaybackSource {
         val media = checkNotNull(converter.invoke(null, track.entity))
         val audio = LibraryProbe.localPath(HostCatalog.mediaLocation.invoke(media) as? String)
