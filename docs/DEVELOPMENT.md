@@ -102,10 +102,19 @@
 
 每次修复从最新正式源码或已确认的联动源码继续，保留 CUE 播放与数字化碟片的分轨标识约定。不能以早期测试包覆盖后续已经确认的代码。
 
+## 歌曲页播放范围与随机候选门禁
+
+两项检查可以分开运行，均不需要椒盐宿主归档。每项固定检查 6 个用例，测试失败、缺失或跳过都会阻止本次打包。两组用例也纳入完整测试套件，统计总数时只计一次。
+
+- `bash gradlew songsAlbumScopeGate` 检查歌曲页是否错误继承专辑循环。先建立独立 FLAC 专辑或多碟 CUE 专辑的队列，再从歌曲页点播同一音源。手动切歌和自然播完须跨越专辑边界，在整份列表末尾循环。随机切回列表循环须从当前行继续。另以专辑详情页为对照，检查跨碟后仍在本专辑循环。
+- `bash gradlew songsShuffleCoverageGate` 检查普通歌曲和 CUE 分轨的双向随机覆盖，关联历史 [#26](https://github.com/tigerJX95/CUE-for-Salt-Player/issues/26)。对 20 首独立 FLAC 和 10 条分轨的混排列表逐个指定候选序号，核对每个起点可达的歌曲集合。覆盖整轨显示和隐藏、分轨隐藏和移除、顶部随机按钮与模式切换。不得通过少量随机抽样判定覆盖。
+
+`bash gradlew --continue songsAlbumScopeGate songsShuffleCoverageGate` 可一次查看两个结果。分别打开 `build/reports/tests/songsAlbumScopeGate/index.html` 和 `build/reports/tests/songsShuffleCoverageGate/index.html` 定位失败用例。测试输出不替代播放器实机检查。
+
 ## 自动检查
 
 - `bash gradlew test`：检查 CUE 解析、FLAC 内嵌 CUE、时长、混合列表、跨碟布局、移除和隐藏、勾选与当前结果恢复范围、随机及队列衔接、封面和出碟联动标识。问题反馈模板的平台与提交前确认字段必须保持复选框。
-- `bash gradlew plugin`：先运行完整单元测试，再生成测试插件；单元测试失败时不打包。
+- `bash gradlew plugin`：先运行两项播放门禁和完整单元测试，再生成测试插件；单元测试失败时不打包。
 - 开发期间在 `gradle.properties` 设置 `previewVersion`，构建默认使用该测试版本。命令行可用 `-PpreviewVersion=<版本>-test.<N>` 或 `-PpreviewVersion=<版本>-RC<N>` 临时指定预览版本。构建时会检查其基础版本与 `build.gradle` 中的 `releasedVersion` 是否一致，避免文档和插件版本错位。发布正式版时清除该属性，并同步更新中英文 README。
 - 运行 `bash gradlew test --tests 'spw.cue.IssueTemplateContractTest'` 可核对中英文 README 的当前版本、兼容验证表、安装包路径和问题反馈模板中的版本示例，并检查最新版是否重复写入历史更新。
 - `bash gradlew releasePlugin -PspwHostArchive=/path/to/SaltPlayer-ffmpeg-x64.dll`：正式打包入口。除单元测试外，必须通过真实宿主检查；缺少宿主归档或检查失败时，不生成本次正式插件。
@@ -113,7 +122,7 @@
 
 真实宿主检查需要与本版匹配的椒盐 1.20.0 归档，先核对新版 Workshop 和 SaltUI 接口，再验证主歌曲页、艺术家详情歌曲列表、专辑详情和封面接入，并以真实 Track 与分组数据模型执行分轨投影。检查混合普通歌曲、保留及隐藏整轨、隐藏／移除分轨、分轨时长、输入不变、页面隔离和 CUE 缺失后的回退。还必须通过真实右键菜单执行批量隐藏和批量移除，验证隐藏分轨可在管理窗口恢复，移除分轨离开窗口及曲库，重新导入后回到列表且不继承勾选。播控条检查使用当前宿主的 Compose 类读取、改写和恢复文字，并验证能定位用于更新已有标签的合成器。临时音频与 CUE 样本在检查结束后删除，宿主归档不打进源码包。
 
-GitHub 的 `CUE 回归检查` 工作流在 push 和 pull request 时执行单元与模板检查。公开 CI 不保存或分发椒盐宿主归档，因此真实宿主检查由正式打包入口强制执行。仓库如需阻止不通过的 PR 合并，应在分支保护中将 `regression` 设为必需检查。
+GitHub 的 `CUE 回归检查` 工作流在 push 和 pull request 时分别报告 `songsAlbumScopeGate`、`songsShuffleCoverageGate` 和完整的 `regression` 结果。公开 CI 不保存或分发椒盐宿主归档，因此真实宿主检查由正式打包入口强制执行。仓库如需阻止不通过的 PR 合并，应在分支保护中将上述三项设为必需检查。
 
 整轨艺术家是宿主回归门禁的一部分。检查以宿主的整轨对象为输入，核对「未知艺术家」能回退到专辑署名、已有歌曲署名优先、没有可用署名时保留宿主文案。门禁将实际解析出的署名依次写入原生文字节点，检查换源时署名能更新，并确认原始文案可恢复。也会检查能否定位已绘制的艺术家文字组。宿主升级后用新版归档重跑，任一项失败即中止正式打包。
 
