@@ -33,7 +33,7 @@ internal class NativeCueShuffle(
     private val orderedBoundary = CueShuffleBoundary()
     private val hooks = mutableListOf<AutoCloseable>()
     private data class Pool(
-        val queue: HostCueQueue.Snapshot, val entries: List<CueShuffleEntry>, val timelines: Map<Path, AlbumCue>
+        val queue: HostCueQueue.Snapshot, val candidates: CueShuffleCandidates, val timelines: Map<Path, AlbumCue>
     )
     @Volatile private var pool: Pool? = null
     private var pending: CuePendingTransition? = null
@@ -68,7 +68,8 @@ internal class NativeCueShuffle(
                             } else if (pool?.timelines?.isNotEmpty() == true) {
                                 call.setResult(null)
                                 EventQueue.invokeLater {
-                                    if (!active()) return@invokeLater
+                                    if (!active() || host.current.value !== item ||
+                                        CueSongOrder.ownsNavigation(playbackMode())) return@invokeLater
                                     try {
                                         if (!request(direction)) {
                                             bypass.set(true)
@@ -104,7 +105,7 @@ internal class NativeCueShuffle(
             scope.launch {
                 combine(queue.flow, revision) { state, rev ->
                     val snapshot = try {
-                        if (state != null && playbackMode() in setOf("Random", "Circle", "CircleEnd")) queue.snapshot(state) else null
+                        if (state != null && playbackMode() in setOf("Random", "Circle", "CircleEnd")) queue.snapshot(state, pool?.queue) else null
                     } catch (error: Exception) {
                         report("随机队列读取失败：${error.javaClass.simpleName}")
                         null
@@ -121,10 +122,10 @@ internal class NativeCueShuffle(
                     if (snapshot == null || !active()) return@collectLatest
                     try {
                         val built = runInterruptible(Dispatchers.IO) { buildPool(snapshot, requestedRevision != appliedRevision) }
-                        if (active() && playbackMode() == requestedMode && queue.snapshot() == snapshot) {
+                        if (active() && playbackMode() == requestedMode && queue.matches(snapshot)) {
                             pool = built
                             appliedRevision = requestedRevision
-                            report(if (built.timelines.isEmpty()) "当前队列无 CUE，使用原生播放" else "当前队列 ${built.entries.size} 首 · ${if (requestedMode == "Random") "按分轨随机" else "按队列顺序衔接"}")
+                            report(if (built.timelines.isEmpty()) "当前队列无 CUE，使用原生播放" else "当前队列 ${built.candidates.entries.size} 首 · ${if (requestedMode == "Random") "按分轨随机" else "按队列顺序衔接"}")
                         }
                     } catch (error: CancellationException) {
                         throw error
@@ -172,7 +173,7 @@ internal class NativeCueShuffle(
     fun ownsNaturalEnd(): Boolean = when (playbackMode()) {
         "Random", "RepeatOne" -> true
         "Circle", "CircleEnd" -> ownsOrderedNavigation() || pool?.let {
-            it.timelines.isNotEmpty() && it.queue.items.size > 1 && queue.snapshot() == it.queue
+            it.timelines.isNotEmpty() && it.queue.items.size > 1 && queue.matches(it.queue)
         } == true
         else -> false
     }
@@ -213,7 +214,7 @@ internal class NativeCueShuffle(
             }
             check(entries.size <= 200_000) { "随机分轨候选过多" }
         }
-        return Pool(snapshot, entries.distinctBy { it.key }, timelines)
+        return Pool(snapshot, CueShuffleCandidates(entries), timelines)
     }
 
     private fun observe(item: Any?, progress: Any?) {
@@ -235,6 +236,12 @@ internal class NativeCueShuffle(
             return
         }
         orderedBoundary.reset()
+        // The host end callback handles full files and final segments. Do not also advance
+        // through the native shuffle pool while the Songs cursor owns this transition.
+        if (ordered != null || CueSongOrder.ownsNavigation(mode)) {
+            boundary.reset()
+            return
+        }
         val data = pool ?: return
         val timeline = data.timelines[audio]
         val actualTrack = cueTrackAt(timeline?.tracks.orEmpty(), position, duration)
@@ -269,7 +276,7 @@ internal class NativeCueShuffle(
     private fun request(direction: Int, ended: CueTrack? = null): Boolean {
         val data = pool?.takeIf { it.timelines.isNotEmpty() } ?: return false
         val mode = playbackMode()
-        if (!active() || mode !in setOf("Random", "Circle", "CircleEnd") || queue.snapshot() != data.queue) return false
+        if (!active() || mode !in setOf("Random", "Circle", "CircleEnd") || !queue.matches(data.queue)) return false
         val item = host.current.value ?: return false
         if (isWholeFile(item)) return false
         val audio = LibraryProbe.localPath(host.path.invoke(item) as? String)
@@ -280,19 +287,21 @@ internal class NativeCueShuffle(
         if (pending?.blocks(audio, actualTrack) == true) return true
         pending = null
         val current = ended ?: actualTrack
-        val currentEntry = data.entries.firstOrNull {
+        val entries = data.candidates.entries
+        val sequential = mode != "Random"
+        val currentEntry = if (sequential) null else entries.firstOrNull {
             it.audio == audio && (it.track == null && current == null || it.track?.matchesPlaybackTrack(current) == true)
         }
         val excluded = removed()
-        val sequential = mode != "Random"
         val sourceIndex = queue.currentSourceIndex(data.queue, item) ?: return false
         if (sequential && (current == null || !cueSourceEdge(data.timelines[audio]?.tracks.orEmpty(), current,
                 host.duration.invoke(progress) as Long, direction))) return false
         val previous = if (!sequential && direction < 0) history.lastOrNull {
-            it.key !in excluded && data.entries.any { candidate -> candidate.key == it.key } && it.key != currentEntry?.key
+            it.key !in excluded && entries.any { candidate -> candidate.key == it.key } && it.key != currentEntry?.key
         } else null
-        val target = if (sequential) nextCueQueueSource(data.entries, sourceIndex, direction, mode, excluded)
-            else previous ?: chooseCueShuffleEntry(data.entries, audio, current, excluded)
+        val target = if (sequential) nextCueQueueSource(entries, sourceIndex, direction, mode, excluded)
+            else previous ?: data.candidates.choose(audio, current, excluded)
+        if (CueSongOrder.ownsNavigation(mode)) return true
         if (host.current.value !== item || !active() || playbackMode() != mode) return false
         if (target == null) {
             if (sequential && mode == "CircleEnd" && direction > 0) {

@@ -144,7 +144,7 @@ internal class NativeSongCue(
         data class Original(
             val index: Int, val artwork: SongArtwork?, val sourceId: String, val unprojectedWave: Any? = null
         ) : RowPlan
-        data class Cue(val song: Song) : RowPlan
+        data class Cue(val song: Song, val playbackIndex: Int) : RowPlan
     }
     private data class GroupPlan(val nativeCount: Int, val rows: List<RowPlan>)
     private data class LocateRow(val key: String, val track: CueTrack?)
@@ -154,7 +154,6 @@ internal class NativeSongCue(
         private val groups: List<Any>,
         nativeRows: List<Any>,
         val selectableGroups: List<Any>,
-        val cueKeys: Set<String>,
         val entries: List<GroupPlan>,
         val playbackRows: List<OrderedSong>,
         val playbackTracks: List<AlbumHookTarget.Track>,
@@ -162,22 +161,36 @@ internal class NativeSongCue(
     ) : List<Any> by groups {
         // The host's click callback retains this list, including the projection it actually rendered.
         val renderingGroups = RenderingGroups(this, nativeRows)
-        val visibleCueTracks = entries.flatMap { it.rows }.filterIsInstance<RowPlan.Cue>()
-            .groupBy({ it.song.source.id }, { it.song.track })
-        val selectionEntries = entries.flatMap { it.rows }.filterIsInstance<RowPlan.Cue>()
-            .associate { it.song.key to it.song.visibilityKey }
+        val songOrder: CueSongOrder.Songs
+        val visibleCueTracks: Map<String, List<CueTrack>>
+        val selectionEntries: Map<String, String>
+        val cueKeys: Set<String>
+        private val locateRows: Map<String, List<LocateRow>>
 
-        private val locateRows = buildMap<String, MutableList<LocateRow>> {
-            for (group in this@SongGroups.entries) {
+        init {
+            val tracks = mutableMapOf<String, MutableList<CueTrack>>()
+            val selection = mutableMapOf<String, String>()
+            val locations = mutableMapOf<String, MutableList<LocateRow>>()
+            for (group in entries) {
                 for (row in group.rows) {
                     when (row) {
-                        is RowPlan.Cue -> getOrPut(row.song.source.id, ::mutableListOf).add(LocateRow(row.song.key, row.song.track))
+                        is RowPlan.Cue -> {
+                            val song = row.song
+                            tracks.getOrPut(song.source.id, ::mutableListOf).add(song.track)
+                            selection[song.key] = song.visibilityKey
+                            locations.getOrPut(song.source.id, ::mutableListOf).add(LocateRow(song.key, song.track))
+                        }
                         is RowPlan.Original -> if (row.artwork != null) {
-                            getOrPut(row.sourceId, ::mutableListOf).add(LocateRow(row.sourceId, null))
+                            locations.getOrPut(row.sourceId, ::mutableListOf).add(LocateRow(row.sourceId, null))
                         }
                     }
                 }
             }
+            songOrder = CueSongOrder.Songs(playbackRows, tracks.keys)
+            visibleCueTracks = tracks
+            selectionEntries = selection
+            cueKeys = selection.keys
+            locateRows = locations
         }
 
         fun locateKey(id: String, playing: CueTrack?): String? =
@@ -227,7 +240,7 @@ internal class NativeSongCue(
     fun resumeBookletLibrary(id: String, frame: Long?) {
         val songs = bookletSongs?.takeIf { active() && mount.value.enabled } ?: return
         val index = CueBookletLink.indexOf(songs.playbackRows, id, frame)
-        if (index >= 0) CueSongOrder.remember(songs.playbackRows, index, active, playVisibleSong(songs))
+        if (index >= 0) CueSongOrder.resumeSongs(songs.songOrder, index, active, playVisibleSong(songs))
     }
 
     private val failedProjection = mutableStateOf<FilterInput?>(null)
@@ -277,6 +290,7 @@ internal class NativeSongCue(
             if (keys.isNotEmpty() && active()) {
                 clearCueSelection(rowKeys)
                 if (!active()) return@changeVisibility
+                audio.forEach(FolderCover.shared::invalidateSong)
                 store.restoreRemoved(keys)
                 refreshAlbum(tracks.map(target::id))
             }
@@ -463,10 +477,10 @@ internal class NativeSongCue(
         val orderedStarts = try {
             installOrderedStarts()
         } catch (error: Exception) {
-            diagnostics.failed("接入歌曲页顺序点播", error)
+            diagnostics.failed("接入歌曲页点播", error)
             null
         } catch (error: LinkageError) {
-            diagnostics.failed("接入歌曲页顺序点播", error)
+            diagnostics.failed("接入歌曲页点播", error)
             null
         }
         val locateHook = try {
@@ -635,7 +649,7 @@ internal class NativeSongCue(
         try {
             val selection = call.args[1]
             val mode = selection as? Enum<*>
-            val displayed = songStartGroups(call.args.firstOrNull())
+            val displayed = songStartGroups(groupsForDrawing(call.args.firstOrNull()))
             val selectedSource = if (mode == null) {
                 val entity = checkNotNull(selection)
                 AlbumHookTarget.Track(target.id(entity), entity).also {
@@ -653,22 +667,17 @@ internal class NativeSongCue(
                 if (mode != null) CueSongOrder.clear()
                 return
             }
-            val index = if (selectedSource == null) 0 else visible.playbackRows.indexOfFirst {
-                it.source.id == selectedSource.id && it.cue == null
-            }
-            if (index < 0) return
-            if (!CueSongOrder.isOrdered(mode?.name ?: target.playback.playbackMode())) {
-                if (selectedSource == null) CueSongOrder.clear()
-                else CueSongOrder.remember(visible.playbackRows, index, active, playVisibleSong(visible))
-                return
-            }
+            // Native groups deliberately omit virtual rows. Passing them to the host for Random
+            // would start only ordinary files (or leave the previous album running for an empty list).
+            val index = visible.songOrder.startIndex(selectedSource?.id, mode?.name,
+                visibility?.recovery?.value?.removedFromLibrary.orEmpty()) ?: return
             mode?.let(target.playback::changeMode)
             beginOrderedPlayback(visible, index)
             call.setResult(if (mode == null) Unit else null)
         } catch (error: Exception) {
-            diagnostics.failed("歌曲页顺序点播", error)
+            diagnostics.failed("歌曲页点播", error)
         } catch (error: LinkageError) {
-            diagnostics.failed("歌曲页顺序点播", error)
+            diagnostics.failed("歌曲页点播", error)
         }
     }
 
@@ -680,11 +689,11 @@ internal class NativeSongCue(
 
     private fun beginOrderedPlayback(groups: SongGroups, index: Int) {
         CueAlbumSequence.clear()
-        CueSongOrder.start(groups.playbackRows, index, active, play = playVisibleSong(groups))
+        CueSongOrder.startSongs(groups.songOrder, index, active, play = playVisibleSong(groups))
     }
 
     private fun playVisibleSong(groups: SongGroups): (OrderedSong, Boolean, Boolean) -> Unit = { row, change, first ->
-        target.playback.playAt(row.source, row.cue?.startMs ?: 0L, change, groups.playbackTracks, replaceQueue = first)
+        target.playback.playAt(row.source, row.cue?.startMs ?: 0L, change, groups.playbackTracks, replaceQueue = first, followSongs = true)
     }
 
     private fun installSelection(binding: NativeSongSelection, locate: NativeSongLocate?): AutoCloseable {
@@ -937,7 +946,8 @@ internal class NativeSongCue(
             var hidden = 0
             var removed = 0
             val expanded = buildList {
-                for (entity in entities.filterNotNull()) {
+                for (entity in entities) {
+                    if (entity == null) continue
                     val split = library.sources[entity]
                     if (!hide || split == null) add(entity)
                     split?.forEach { track ->
@@ -1148,35 +1158,44 @@ internal class NativeSongCue(
 
     private fun remapGroups(groups: List<Any>, songs: Map<String, Song>, artistPage: Boolean = false): SongGroups {
         val rowPlans = mutableListOf<GroupPlan>()
-        val cueKeys = mutableSetOf<String>()
-        val cueSources = songs.values.associate { it.source.id to it.artwork }
-        val wholeArtists = songs.values.associate { it.source.entity to it.wholeArtist }
+        val playbackRows = mutableListOf<OrderedSong>()
+        val playbackTracks = mutableListOf<AlbumHookTarget.Track>()
+        val queued = hashSetOf<String>()
+        val cueSources = mutableMapOf<String, SongArtwork>()
+        val wholeArtists = mutableMapOf<Any, String?>()
+        for (song in songs.values) {
+            cueSources[song.source.id] = song.artwork
+            wholeArtists[song.source.entity] = song.wholeArtist
+        }
         val nativeGroups = mutableListOf<Any>()
         val renderingGroups = groups.map { group ->
             val originals = mutableListOf<Any>()
-            val rows = target.tracksIn(group).filterNotNull().map { entity ->
+            val ordinary = mutableListOf<Any>()
+            val rows = mutableListOf<RowPlan>()
+            // Preserve the host's filtered order for rendering, Shift selection and playback together.
+            for (entity in target.tracksIn(group)) {
+                if (entity == null) continue
                 val id = target.id(entity)
                 val song = songs[id]
                 if (song == null) {
-                    RowPlan.Original(originals.size, cueSources[id], id).also { originals.add(entity) }
+                    val artwork = cueSources[id]
+                    rows.add(RowPlan.Original(originals.size, artwork, id))
+                    originals.add(entity)
+                    if (artwork == null) ordinary.add(entity)
                 } else {
-                    cueKeys.add(song.key)
-                    RowPlan.Cue(song)
+                    rows.add(RowPlan.Cue(song, playbackRows.size))
                 }
+                val source = song?.source ?: AlbumHookTarget.Track(id, entity)
+                playbackRows.add(OrderedSong(source, song?.track, wholeArtists[entity], song?.visibilityKey))
+                if (queued.add(source.id)) playbackTracks.add(source)
             }
             rowPlans.add(GroupPlan(originals.size, rows))
             // The backing list must change even when the source row is kept. The host can otherwise
             // compare it equal to its previous native list and skip the CUE content callbacks.
-            nativeGroups.add(target.replaceTracks(group, originals.filter { target.id(it) !in cueSources }))
+            nativeGroups.add(target.replaceTracks(group, ordinary))
             target.replaceTracks(group, originals)
         }
-        val playbackRows = groups.flatMap { target.tracksIn(it).filterNotNull() }.map { entity ->
-            val id = target.id(entity)
-            val song = songs[id]
-            OrderedSong(song?.source ?: AlbumHookTarget.Track(id, entity), song?.track, wholeArtists[entity])
-        }
-        val playbackTracks = playbackRows.map { it.source }.distinctBy { it.id }
-        return SongGroups(nativeGroups, renderingGroups, groups, cueKeys, rowPlans, playbackRows, playbackTracks, artistPage)
+        return SongGroups(nativeGroups, renderingGroups, groups, rowPlans, playbackRows, playbackTracks, artistPage)
     }
 
     private fun unprojectedCoverRows(groups: List<*>): List<GroupPlan>? {
@@ -1250,12 +1269,18 @@ internal class NativeSongCue(
             }
             if (!active()) return
             var group = 0
+            var renderedCount = 0
             val render = entries.map { entry ->
                 if (entry.method == target.itemBatch) {
                     val items = plans.getOrNull(group++) ?: error("歌曲列表批次与分组不匹配")
                     check(entry.args.first() == items.nativeCount) { "歌曲列表曲目数量不匹配" }
-                    ScopeCall(entry.method, withCueRows(entry.args, items.rows, groups, selection, selectionState, menuRequest, listFocus))
-                } else entry
+                    val offset = renderedCount
+                    renderedCount += items.rows.size
+                    ScopeCall(entry.method, withCueRows(entry.args, items.rows, groups, selection, selectionState, menuRequest, listFocus, offset))
+                } else {
+                    renderedCount++
+                    entry
+                }
             }
             check(group == plans.size) { "歌曲列表批次缺失" }
             // The host ignores the Unit returned by this list-content lambda.
@@ -1308,7 +1333,7 @@ internal class NativeSongCue(
     @Suppress("UNCHECKED_CAST")
     private fun withCueRows(
         original: Array<Any?>, rows: List<RowPlan>, groups: SongGroups?,
-        selection: NativeSongSelection?, selectionState: Any?, menuRequest: NativeCueMenuRequest?, listFocus: FocusRequester?
+        selection: NativeSongSelection?, selectionState: Any?, menuRequest: NativeCueMenuRequest?, listFocus: FocusRequester?, offset: Int
     ): Array<Any?> {
         if (rows.all { it is RowPlan.Original && it.artwork == null && it.unprojectedWave == null }) return original
         val key = original[1] as (Int) -> Any?
@@ -1353,7 +1378,7 @@ internal class NativeSongCue(
                         }
                     }
                 }
-                is RowPlan.Cue -> SongRowMenu(row.song, selection, selectionState, checkNotNull(groups), menuRequest, listFocus)
+                is RowPlan.Cue -> SongRowMenu(row, selection, selectionState, checkNotNull(groups), menuRequest, listFocus, offset + i)
             }
         }
         return arrayOf(rows.size, rowKey, rowType, rowFlag, rowOverlay, rowContent)
@@ -1376,15 +1401,16 @@ internal class NativeSongCue(
 
     @Composable
     private fun SongRowMenu(
-        song: Song, selection: NativeSongSelection?, selectionState: Any?, groups: SongGroups,
-        menuRequest: NativeCueMenuRequest?, listFocus: FocusRequester?
+        row: RowPlan.Cue, selection: NativeSongSelection?, selectionState: Any?, groups: SongGroups,
+        menuRequest: NativeCueMenuRequest?, listFocus: FocusRequester?, renderedIndex: Int
     ) {
+        val song = row.song
         val focusOnPress = Modifier.cueSongListFocus(listFocus, active) { shift ->
-            selectionReady && selectionState != null && rangeSelection?.press(selectionState, song.key, shift) == true
+            selectionReady && selectionState != null && rangeSelection?.press(selectionState, song.key, shift, renderedIndex) == true
         }
         val store = visibility
         if (store == null) {
-            SongRow(song, selection, selectionState, groups, focusOnPress)
+            SongRow(row, selection, selectionState, groups, focusOnPress)
         } else {
             val items = CueRemoval.menu(
                 { changeVisibility { store.hide(song.visibilityKey) } },
@@ -1394,7 +1420,7 @@ internal class NativeSongCue(
                 { hideSelectedEntries(store, it) }
             )
             SongContextMenu(items, song.key, menuRequest) { input ->
-                SongRow(song, selection, selectionState, groups, focusOnPress.then(input))
+                SongRow(row, selection, selectionState, groups, focusOnPress.then(input))
             }
         }
     }
@@ -1424,9 +1450,10 @@ internal class NativeSongCue(
 
     @Composable
     private fun SongRow(
-        song: Song, selection: NativeSongSelection?, selectionState: Any?, groups: SongGroups,
+        row: RowPlan.Cue, selection: NativeSongSelection?, selectionState: Any?, groups: SongGroups,
         input: Modifier = Modifier
     ) {
+        val song = row.song
         var seeking by remember(song.key) { mutableStateOf(false) }
         val scope = rememberCoroutineScope()
         val hostTheme = nativeSongRowTheme()
@@ -1449,11 +1476,10 @@ internal class NativeSongCue(
                             val context = currentCoroutineContext()
                             seekLock.withLock {
                                 LibraryProbe.playAlbumTrack(song.track, song.fileDuration, { active() && context.isActive }) { at, change ->
-                                    val index = groups.playbackRows.indexOfFirst { it.cue === song.track }
-                                    val fromSongs = !groups.artistPage && index >= 0
-                                    if (fromSongs) {
-                                        CueAlbumSequence.clear()
-                                        CueSongOrder.start(groups.playbackRows, index, active, play = playVisibleSong(groups))
+                                    // The logical index belongs to this exact projection and excludes headings.
+                                    val index = row.playbackIndex
+                                    if (!groups.artistPage) {
+                                        beginOrderedPlayback(groups, index)
                                     } else {
                                         CueAlbumSequence.clear()
                                         CueSongOrder.clear()

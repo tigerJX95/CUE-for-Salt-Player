@@ -92,7 +92,17 @@ class CueBookletTest {
             assertNull(CueSongOrder.current("Circle",other.id,otherFirst.audio))
             assertEquals(2,calls.size)
             assertFalse(action("play",other.id,0))
-        } finally { link.close() }
+
+            assertTrue(action("enter",other.id,0))
+            val songs = CueSongOrder.Songs(listOf(OrderedSong(AlbumHookTarget.Track(other.id, other), otherFirst),
+                OrderedSong(AlbumHookTarget.Track(single.id, single), null)))
+            CueSongOrder.startSongs(songs, 0, { true }) { _, _, _ -> }
+            assertFalse(action("sync",other.id,0))
+            assertFalse(action("play",other.id,0))
+            assertFalse(action("leave",other.id,0))
+            assertTrue(CueSongOrder.step("Circle",other.id,otherFirst.audio,1,emptySet()) { fail() })
+            assertEquals(single.id, CueSongOrder.current("Random",single.id,null)?.row?.source?.id)
+        } finally { link.close(); CueSongOrder.clear() }
         assertNull(UIManager.get(CueBookletLink.KEY))
     }
 }

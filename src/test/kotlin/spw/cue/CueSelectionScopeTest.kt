@@ -34,4 +34,47 @@ class CueSelectionScopeTest {
         val filtered = mapOf("cue:1" to keys[1])
         assertEquals(setOf(keys[1]), CueRemoval.selectedEntries(filtered, setOf("cue:0", "cue:1"), store))
     }
+
+    @Test fun menuEligibilityPreservesSeparateRowsWithOneSharedAudioAndSkipsNativeIds() {
+        val a = CUE_SONG_KEY_PREFIX + "disc:1"
+        val b = CUE_SONG_KEY_PREFIX + "disc:2"
+        val selected = setOf(a, b, "ordinary", null)
+        val checked = mutableListOf<Any>()
+        val result = CueSongMenuSelection.routableKeys(selected, Any::toString) {
+            checked.add(it)
+            "shared-file"
+        }
+        assertEquals(setOf(a, b), result)
+        assertEquals(listOf(a, b), checked)
+    }
+
+    @Test fun unresolvedSelectionNeverRoutesAPartialBatchToTheHost() {
+        val a = CUE_SONG_KEY_PREFIX + "disc:1"
+        val b = CUE_SONG_KEY_PREFIX + "disc:2"
+        val selected = setOf(a, "ordinary", b)
+        assertTrue(CueSongMenuSelection.routableKeys(selected, Any::toString) { if (it == a) "visible" else null }.isEmpty())
+        assertTrue(CueSongMenuSelection.routableKeys(setOf("ordinary"), Any::toString) { error("native row") }.isEmpty())
+    }
+
+    private class Key(val value: String) {
+        var reads = 0
+        fun read() = value.also { reads++ }
+    }
+
+    @Test fun matchingPositionReadsOnlyOneKeyAndDoesNotScanPreviousGroups() {
+        val entries = List(30_000) { Key("row-$it") }
+        val method = Key::class.java.getMethod("read").apply { isAccessible = true }
+        val rows = NativeSongRange.Rows(entries, method, Key::class.java)
+        assertEquals(29_999, rows.indexOf("row-29999", 29_999))
+        assertEquals(1, entries.sumOf { it.reads })
+    }
+
+    @Test fun staleOrNonSelectablePositionsNeverReplaceTheRequestedSong() {
+        val entries = listOf(Key("other"), "heading", Key("target"))
+        val method = Key::class.java.getMethod("read").apply { isAccessible = true }
+        val rows = NativeSongRange.Rows(entries, method, Key::class.java)
+        for (hint in listOf(-1, 0, 1, 2, 3)) assertEquals(2, rows.indexOf("target", hint))
+        assertNull(rows.indexOf("filtered-out", 2))
+        assertNull(rows.indexOf("heading", 1))
+    }
 }

@@ -18,9 +18,12 @@ internal class NativeAlbumPlayback private constructor(
 
     fun playAt(
         track: AlbumHookTarget.Track, position: Long, switchSource: Boolean,
-        context: List<AlbumHookTarget.Track> = emptyList(), replaceQueue: Boolean = false
+        context: List<AlbumHookTarget.Track> = emptyList(), replaceQueue: Boolean = false,
+        followSongs: Boolean = false
     ) {
-        playAt(nativeSource(track), position, switchSource, replaceQueue) { context.map(::nativeSource) }
+        playAt(nativeSource(track), position, switchSource, replaceQueue, context.takeIf { followSongs }) {
+            context.map(::nativeSource)
+        }
     }
 
     fun playbackMode(): String? = queue?.mode()
@@ -53,18 +56,20 @@ internal class NativeAlbumPlayback private constructor(
 
     private fun playAt(
         target: CuePlaybackSource, position: Long, switchSource: Boolean,
-        replaceQueue: Boolean = false, context: () -> List<CuePlaybackSource>
+        replaceQueue: Boolean = false, songs: List<AlbumHookTarget.Track>? = null, context: () -> List<CuePlaybackSource>
     ) {
         val controller = instance.get(null)
-        val currentQueue = runCatching { queue?.snapshot() }.getOrNull()
+        val currentQueue = if (replaceQueue) null else runCatching { queue?.snapshot() }.getOrNull()
         val existing = currentQueue?.sources.orEmpty().map { CuePlaybackSource(it.id, it.audio, it.media) }
+        // A multi-disc album can contain the target without being the queue selected in Songs.
+        val replace = replaceQueue || songs != null && !sameSongSources(existing, songs)
         val alreadyComplete = existing.size > 1 && existing.any {
             it.id == target.id || target.audio != null && it.audio == target.audio
         }
-        val visible = if (replaceQueue || !alreadyComplete) context() else emptyList()
-        val selected = cuePlaybackScope(existing, visible, target, replaceQueue)
+        val visible = if (replace || !alreadyComplete) context() else emptyList()
+        val selected = cuePlaybackScope(existing, visible, target, replace)
         val repairSingleFile = selected.sources.size > 1 && existing.size <= 1
-        if (switchSource || repairSingleFile || replaceQueue) {
+        if (switchSource || repairSingleFile || replace) {
             if (selected.sources.size > 1) {
                 instance.type.getMethod("setPlaybackQueue", List::class.java, Int::class.javaPrimitiveType)
                     .invoke(controller, selected.sources.map { it.media }, selected.index)

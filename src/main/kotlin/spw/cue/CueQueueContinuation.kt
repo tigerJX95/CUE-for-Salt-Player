@@ -5,6 +5,9 @@ import java.nio.file.Path
 internal data class CuePlaybackSource(val id: String, val audio: Path?, val media: Any)
 internal data class CuePlaybackScope(val sources: List<CuePlaybackSource>, val index: Int)
 
+internal fun sameSongSources(existing: List<CuePlaybackSource>, songs: List<AlbumHookTarget.Track>): Boolean =
+    existing.size == songs.size && existing.indices.all { existing[it].id == songs[it].id }
+
 /** Start from the selected page, or retain the established queue when continuing playback. */
 internal fun cuePlaybackScope(
     existing: List<CuePlaybackSource>, context: List<CuePlaybackSource>, target: CuePlaybackSource,
@@ -24,8 +27,8 @@ internal fun cuePlaybackScope(
 
 internal fun cueSourceEdge(tracks: List<CueTrack>, current: CueTrack, durationMs: Long, step: Int): Boolean {
     if (step != -1 && step != 1) return false
-    val playable = tracks.filter { CuePlaybackWindow.from(it, durationMs) != null }
-    val edge = if (step > 0) playable.lastOrNull() else playable.firstOrNull()
+    val edge = if (step > 0) tracks.lastOrNull { CuePlaybackWindow.from(it, durationMs) != null }
+        else tracks.firstOrNull { CuePlaybackWindow.from(it, durationMs) != null }
     return edge?.matchesPlaybackTrack(current) == true
 }
 
@@ -33,15 +36,24 @@ internal fun cueSourceEdge(tracks: List<CueTrack>, current: CueTrack, durationMs
 internal fun nextCueQueueSource(
     entries: List<CueShuffleEntry>, currentSource: Int, direction: Int, mode: String?, removed: Set<String>
 ): CueShuffleEntry? {
-    if (direction != -1 && direction != 1 || mode !in setOf("Circle", "CircleEnd")) return null
-    val available = entries.filter { it.track == null || it.key !in removed }
-        .groupBy { it.sourceIndex }.toSortedMap()
-    val candidate = if (direction > 0) available.keys.firstOrNull { it > currentSource }
-        else available.keys.lastOrNull { it < currentSource }
-    val target = candidate ?: if (mode == "Circle") {
-        if (direction > 0) available.keys.firstOrNull() else available.keys.lastOrNull()
-    } else null
-    if (target == null) return null
-    val tracks = available[target].orEmpty()
-    return if (direction > 0) tracks.firstOrNull() else tracks.lastOrNull()
+    if (direction != -1 && direction != 1 || mode != "Circle" && mode != "CircleEnd") return null
+    // Visit in playback direction so equal source indices keep the first/last playable segment.
+    // Choose the closest source and retain the loop fallback without regrouping or sorting the queue.
+    val forward = direction > 0
+    fun before(a: Int, b: Int) = if (forward) a < b else a > b
+    var next: CueShuffleEntry? = null
+    var wrap: CueShuffleEntry? = null
+    val indices = if (forward) entries.indices else entries.indices.reversed()
+    for (i in indices) {
+        val entry = entries[i]
+        if (entry.track != null && entry.key in removed) continue
+        val index = entry.sourceIndex
+        if (before(currentSource, index)) {
+            if (index == currentSource + direction) return entry
+            if (next == null || before(index, next.sourceIndex)) next = entry
+        } else if (mode == "Circle" && (wrap == null || before(index, wrap.sourceIndex))) {
+            wrap = entry
+        }
+    }
+    return next ?: wrap
 }

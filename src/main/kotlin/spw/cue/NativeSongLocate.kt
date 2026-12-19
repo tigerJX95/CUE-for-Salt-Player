@@ -1,37 +1,32 @@
 package spw.cue
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Composer
 import androidx.compose.runtime.currentComposer
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.moriafly.salt.ui.BasicButton
 import com.moriafly.salt.ui.ButtonAppearance
+import com.moriafly.salt.ui.ButtonDefaults
+import com.moriafly.salt.ui.ControlSize
+import com.moriafly.salt.ui.SaltTheme
 import java.lang.classfile.Instruction
 import java.lang.classfile.Opcode
 import java.lang.classfile.instruction.ConstantInstruction
@@ -76,23 +71,21 @@ internal class NativeSongLocate private constructor(
     fun Button(modifier: Modifier, onClick: () -> Unit) {
         val interaction = remember { MutableInteractionSource() }
         val hovered = interaction.collectIsHoveredAsState().value
-        val theme = nativeSongRowTheme()
-        val foreground = Color(theme.titleColor.toULong())
-        val background = if (foreground.luminance() > .5f) Color(0xff2d2d2d) else Color(0xffeeeeee)
+        val colors = SaltTheme.colors
         val label = "定位当前播放歌曲"
         Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-            if (hovered) {
-                BasicText(label, Modifier.padding(end = 8.dp)
-                    .background(background, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 4.dp),
-                    style = TextStyle(color = foreground, fontSize = 12.sp))
-            }
-            Box(
-                Modifier.size(32.dp).clip(CircleShape).background(background)
-                    .border(Dp.Hairline, foreground.copy(alpha = .35f), CircleShape)
-                    .pointerHoverIcon(PointerIcon.Hand)
-                    .clickable(interactionSource = interaction, indication = null, onClickLabel = label,
-                        role = Role.Button, onClick = onClick),
-                contentAlignment = Alignment.Center
+            if (hovered) CueHint(label, Modifier.padding(end = 8.dp))
+            BasicButton(
+                onClick = onClick,
+                modifier = Modifier.size(32.dp).pointerHoverIcon(PointerIcon.Hand)
+                    .semantics { contentDescription = label },
+                size = ControlSize.Small,
+                contentPadding = PaddingValues(0.dp),
+                colors = ButtonDefaults.colors(ButtonAppearance.Subtle).copy(
+                    containerColor = colors.popup, contentColor = colors.text
+                ),
+                border = BorderStroke(Dp.Hairline, colors.stroke),
+                interactionSource = interaction
             ) {
                 // Reuse the host's glyph without opening its hover tooltip scene.
                 icon(currentComposer, 0)

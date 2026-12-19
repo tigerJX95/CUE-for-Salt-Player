@@ -3,6 +3,7 @@ package spw.cue
 import androidx.compose.runtime.Composer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.derivedStateOf
 import com.moriafly.salt.ui.Text
 import com.moriafly.salt.ui.UnstableSaltUiApi
 import com.moriafly.salt.ui.popup.PopupMenuAnchor
@@ -20,10 +21,24 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal data class CueSongMenuSelection(val nativeTracks: Set<Any>, val cueEntries: Set<String>) {
     companion object {
+        // Eligibility needs only the row IDs. Partition the native tracks when the menu actually opens.
+        fun routableKeys(tracks: Set<*>, trackId: (Any) -> String, visibleCueEntry: (Any) -> String?): Set<String> {
+            val keys = hashSetOf<String>()
+            for (track in tracks) {
+                if (track == null) continue
+                val id = trackId(track)
+                if (!id.startsWith(CUE_SONG_KEY_PREFIX)) continue
+                if (visibleCueEntry(track) == null) return emptySet()
+                keys.add(id)
+            }
+            return keys
+        }
+
         fun from(tracks: Set<*>, isCue: (Any) -> Boolean, visibleCueEntry: (Any) -> String?): CueSongMenuSelection? {
             val native = LinkedHashSet<Any>()
             val entries = LinkedHashSet<String>()
-            for (track in tracks.filterNotNull()) {
+            for (track in tracks) {
+                if (track == null) continue
                 if (isCue(track)) {
                     entries.add(visibleCueEntry(track) ?: return null)
                 } else {
@@ -39,13 +54,19 @@ internal data class CueSongMenuSelection(val nativeTracks: Set<Any>, val cueEntr
 internal class NativeCueMenuRequest(
     private val popup: PopupState,
     private val activeAnchor: MutableState<PopupMenuAnchor?>,
-    private val tracks: () -> Set<*>,
-    private val canRoute: (Set<*>, String) -> Boolean
+    private val selectedKeys: () -> Set<*>,
+    private val resolveKeys: () -> Set<String>
 ) {
-    fun canOpen(key: String): Boolean = canRoute(tracks(), key)
+    // One request is shared by the rows of this list. Subscribe to the host selection even
+    // when its track getter uses a cached collection. Never use the preview to commit a click.
+    private val preview = derivedStateOf {
+        if (selectedKeys().isEmpty()) emptySet() else resolveKeys()
+    }
+
+    fun canOpen(key: String): Boolean = key in selectedKeys() && key in preview.value
 
     fun open(key: String, anchor: PopupMenuAnchor) {
-        if (!canOpen(key)) return
+        if (key !in selectedKeys() || key !in resolveKeys()) return
         anchor.open {
             activeAnchor.value = anchor
             popup.expend()

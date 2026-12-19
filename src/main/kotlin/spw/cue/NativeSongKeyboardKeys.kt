@@ -22,13 +22,14 @@ internal class NativeSongKeyboardKeys(private val batch: Method) {
         val storage = scopes.get(scope.javaClass)
         @Suppress("UNCHECKED_CAST")
         val keys = storage.field.get(scope) as MutableList<Any>
-        val updates = keys.mapIndexedNotNull { index, entry ->
-            if (!storage.pointerOnly.isInstance(entry)) return@mapIndexedNotNull null
-            val key = storage.keyValue.invoke(entry)
-            if (key is String && key in cueKeys) index to storage.keyboard.newInstance(key) else null
+        // Prepare a detached snapshot first so a binding failure cannot leave partial keyboard updates.
+        val snapshot = ArrayList<Any>(keys.size)
+        for (entry in keys) {
+            val key = if (storage.pointerOnly.isInstance(entry)) storage.keyValue.invoke(entry) else null
+            snapshot.add(if (key is String && key in cueKeys) storage.keyboard.newInstance(key) else entry)
         }
-        for ((index, entry) in updates) keys[index] = entry
-        return NativeSongRange.Rows(keys.toList(), storage.keyValue, storage.keyboard.declaringClass)
+        for (index in snapshot.indices) if (keys[index] !== snapshot[index]) keys[index] = snapshot[index]
+        return NativeSongRange.Rows(snapshot, storage.keyValue, storage.keyboard.declaringClass)
     }
 
     private fun bind(type: Class<*>): Storage {
@@ -70,6 +71,10 @@ internal class NativeSongRange private constructor(
     class Rows(val entries: List<Any>, private val key: Method, private val selectable: Class<*>) {
         fun keyAt(index: Int?): Any? = index?.let(entries::getOrNull)?.takeIf(selectable::isInstance)?.let { key.invoke(it) }
         fun indexOf(value: Any): Int? = entries.indices.firstOrNull { keyAt(it) == value }
+
+        // A rendered position includes headings. Recheck the key in case the host has
+        // already published a different sort or search while an old row is still visible.
+        fun indexOf(value: Any, hint: Int): Int? = if (keyAt(hint) == value) hint else indexOf(value)
     }
 
     private val lists = WeakHashMap<Any, Rows>()
@@ -81,14 +86,15 @@ internal class NativeSongRange private constructor(
         // A native index includes group headings. Never carry a numeric position into a new
         // sort, search or import. Follow the same song if it is still selectable.
         val anchor = readAnchor.invoke(state) as? Int ?: return
-        val next = if (previous == null) null else previous.keyAt(anchor)?.let { rows?.indexOf(it) }
+        val next = if (previous == null) null else previous.keyAt(anchor)?.let { rows?.indexOf(it, anchor) }
         if (next != anchor) writeAnchor.invoke(state, next)
     }
 
     @Synchronized
-    fun press(state: Any, key: String, shift: Boolean): Boolean {
+    @JvmOverloads
+    fun press(state: Any, key: String, shift: Boolean, hint: Int = -1): Boolean {
         val rows = lists[state] ?: return false
-        val index = rows.indexOf(key) ?: return false
+        val index = rows.indexOf(key, hint) ?: return false
         if (!shift) {
             writeAnchor.invoke(state, index)
             return false // Unmodified clicks continue to the existing play or checkbox action.

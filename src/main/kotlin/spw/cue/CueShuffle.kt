@@ -11,16 +11,23 @@ internal data class CueShuffleEntry(
     val startMs: Long get() = track?.startMs ?: 0L
 }
 
-/** Sample individual tracks, never sample a disc first and then its tracks. */
-internal fun chooseCueShuffleEntry(
-    entries: List<CueShuffleEntry>, currentAudio: Path?, currentTrack: CueTrack?,
-    removed: Set<String>, random: Random = Random.Default
-): CueShuffleEntry? {
-    val candidates = entries.distinctBy { it.key }.filter { entry ->
-        (entry.track == null || entry.key !in removed) &&
-            !(entry.audio == currentAudio && (entry.track == null || entry.track.matchesPlaybackTrack(currentTrack)))
+/** Deduplicate once per queue. Each request still uses the current removal set and segment. */
+internal class CueShuffleCandidates(rows: List<CueShuffleEntry>) {
+    val entries = rows.distinctBy { it.key }
+
+    fun choose(
+        currentAudio: Path?, currentTrack: CueTrack?, removed: Set<String>, random: Random = Random.Default
+    ): CueShuffleEntry? {
+        fun eligible(entry: CueShuffleEntry): Boolean =
+            (entry.track == null || entry.key !in removed) &&
+                !(entry.audio == currentAudio && (entry.track == null || entry.track.matchesPlaybackTrack(currentTrack)))
+
+        // Draw one uniform rank in the same order as the filtered list, without allocating that list.
+        val count = entries.count { eligible(it) }
+        if (count == 0) return null
+        var rank = random.nextInt(count)
+        return entries.firstOrNull { eligible(it) && rank-- == 0 }
     }
-    return candidates.takeIf { it.isNotEmpty() }?.let { it[random.nextInt(it.size)] }
 }
 
 /** A completed source/segment switch must release the gate in every playback mode. */

@@ -222,6 +222,31 @@ public class HostRegressionGate {
         System.out.println("PASS whole-song click records the source through the real host hook frame");
     }
 
+    static void verifyQueueSnapshots() throws Exception {
+        Object queue=type("spw.cue.HostCueQueue").getConstructor().newInstance();
+        Class<?> state=(Class<?>)field(queue,"stateType");
+        Constructor<?> make=Arrays.stream(state.getConstructors()).filter(c->c.getParameterCount()==6).findFirst().orElseThrow();
+        Object mode=make.getParameterTypes()[0].getEnumConstants()[0];
+        Constructor<?> wrap=((Class<?>)field(queue,"entryType")).getConstructor(int.class,Object.class);
+        Constructor<?> media=((Class<?>)field(queue,"media")).getConstructor(
+            String.class,String.class,String.class,String.class,String.class,String.class);
+        Object a=media.newInstance("a","a","a","a","a",Path.of("a.wav").toAbsolutePath().toString());
+        Object b=media.newInstance("b","b","b","b","b",Path.of("b.wav").toAbsolutePath().toString());
+        Object replacement=media.newInstance("b","b","b","b","b",Path.of("replacement.wav").toAbsolutePath().toString());
+        List<Object> rows=new ArrayList<>(List.of(wrap.newInstance(0,a),wrap.newInstance(1,b)));
+        Object original=make.newInstance(mode,rows,0,List.of(),0,false);
+        Object snapshot=queue.getClass().getMethod("snapshot",Object.class).invoke(queue,original);
+        Method rebuild=queue.getClass().getMethod("snapshot",Object.class,snapshot.getClass());
+        Object moved=make.newInstance(mode,List.of(wrap.newInstance(0,a),wrap.newInstance(1,b)),1,List.of(),0,false);
+        require(rebuild.invoke(queue,moved,snapshot)==snapshot,"Changing cursor alone must reuse the physical sources");
+        for(List<Object> changed:List.of(List.of(wrap.newInstance(0,b),wrap.newInstance(1,a)),
+                List.of(wrap.newInstance(0,a),wrap.newInstance(1,replacement)),List.of(wrap.newInstance(0,a)))) {
+            Object next=make.newInstance(mode,changed,0,List.of(),0,false);
+            require(!snapshot.equals(rebuild.invoke(queue,next,snapshot)),"Stale queue after reorder, path change or removal");
+        }
+        System.out.println("PASS queue snapshot reuse checks all media in order and rejects a changed scope");
+    }
+
     static void nativeRowPalette() throws Exception {
         Class<?> presentation=type("spw.cue.NativeSongPresentationKt");
         Class<?> palette=type("com.moriafly.salt.ui.SaltColors");
@@ -250,6 +275,59 @@ public class HostRegressionGate {
             require(highlight.invoke(original).equals(before),"Rows outside the override must keep the original accent");
         }
         System.out.println("PASS native row color override uses SaltUI without changing the shared theme");
+    }
+
+    // Check compiled calls including generated Compose lambdas against the actual SPW archive.
+    static void verifySaltUiBindings(Path plugin) throws Exception {
+        var classFile = java.lang.classfile.ClassFile.of();
+        var checked = new HashSet<String>();
+        var owners = new HashSet<String>();
+        try (var jar = new java.util.jar.JarFile(plugin.toFile())) {
+            for (var entry : Collections.list(jar.entries())) {
+                String path = entry.getName();
+                require(!path.startsWith("com/moriafly/salt/"), "SaltUI must be provided by SPW");
+                if (!path.startsWith("spw/cue/") || !path.endsWith(".class")) continue;
+                boolean hover = path.matches("spw/cue/(CueHintKt|NativeSongLocate|CueMiniSeekbarKt).*");
+                java.lang.classfile.ClassModel model;
+                try (var data = jar.getInputStream(entry)) {
+                    model = classFile.parse(data.readAllBytes());
+                }
+                for (var method : model.methods()) {
+                    if (method.code().isEmpty()) continue;
+                    for (var instruction : method.code().get()) {
+                        if (!(instruction instanceof InvokeInstruction call)) continue;
+                        String owner = call.owner().asInternalName();
+                        if (hover &&
+                            owner.startsWith("androidx/compose/ui/window/Popup")) {
+                            throw new AssertionError("Hover hints must stay in the same scene: " + path);
+                        }
+                        if (!owner.startsWith("com/moriafly/salt/ui/") &&
+                            !owner.equals("androidx/compose/foundation/text/BasicTextFieldKt") &&
+                            !owner.startsWith("androidx/compose/foundation/text/input/")) continue;
+                        owners.add(owner);
+                        String name = call.name().stringValue(), descriptor = call.type().stringValue();
+                        String signature = owner + "." + name + descriptor;
+                        if (!checked.add(signature)) continue;
+                        Class<?> target = type(owner.replace('/', '.'));
+                        var mt = java.lang.invoke.MethodType.fromMethodDescriptorString(descriptor, loader);
+                        if (name.equals("<init>")) {
+                            target.getConstructor(mt.parameterArray());
+                        } else {
+                            require(Arrays.stream(target.getMethods()).anyMatch(m ->
+                                name.equals(m.getName()) && m.getReturnType() == mt.returnType()
+                                && Arrays.equals(m.getParameterTypes(), mt.parameterArray())
+                                && Modifier.isStatic(m.getModifiers()) == (call.opcode() == java.lang.classfile.Opcode.INVOKESTATIC)),
+                                "Missing public UI binding: " + signature);
+                        }
+                    }
+                }
+            }
+        }
+        for (String owner : List.of("lazy/LazyDslKt", "lazy/layout/LazyLayoutCacheWindowKt", "ScrollKt",
+                "icons/CheckKt", "icons/UncheckKt", "icons/CloseKt", "IconKt", "ButtonKt")) {
+            require(owners.contains("com/moriafly/salt/ui/" + owner), "Missing SaltUI integration: " + owner);
+        }
+        System.out.println("PASS SPW public SaltUI and search bindings (" + checked.size() + " signatures) and in-scene hover hints");
     }
 
     static void verifyNativeAlbumText(Object catalog) throws Exception {
@@ -413,8 +491,13 @@ public class HostRegressionGate {
         Field route=selectionType.getDeclaredField("mixedMenuRoute");
         route.setAccessible(true);
         Object prior=route.get(selection);
-        route.set(selection,callback("kotlin.jvm.functions.Function2",a ->
-            (a[0].equals(Set.of(cue,normal)) || a[0].equals(Set.of(cue,another))) && a[1].equals(cueKey)));
+        int[] resolutions={0};
+        route.set(selection,callback("kotlin.jvm.functions.Function1",a -> {
+            resolutions[0]++;
+            if(a[0].equals(Set.of(cue,normal)))return Set.of(cueKey);
+            if(a[0].equals(Set.of(cue,another)))return Set.of(cueKey,anotherKey);
+            return Set.of();
+        }));
         try {
             Object bridge=request.invoke(selection,builder,args,selector);
             require(bridge!=null,"Native list builder must provide its actual PopupState and anchor slot");
@@ -424,6 +507,8 @@ public class HostRegressionGate {
             Method getAnchor=mutable.getMethod("getValue"), expanded=popupType.getMethod("getExpend");
             write.invoke(state,Set.of(cueKey,normalKey));
             require(canOpen.invoke(bridge,cueKey).equals(true),"Checked CUE row must share the native mixed popup");
+            require(canOpen.invoke(bridge,cueKey).equals(true) && canOpen.invoke(bridge,anotherKey).equals(false)
+                && resolutions[0]==1,"Rows must share the menu eligibility check and ignore unchecked keys");
             open.invoke(bridge,anotherKey,cueAnchor);
             require(expanded.invoke(popup).equals(false) && getAnchor.invoke(anchorSlot)==oldAnchor,
                 "Right-click outside the checked selection must not open the mixed popup");
@@ -431,18 +516,26 @@ public class HostRegressionGate {
             require(expanded.invoke(popup).equals(true) && getAnchor.invoke(anchorSlot)==cueAnchor,
                 "CUE right-click must open the host popup at the CUE row's anchor");
             popupType.getMethod("dismiss").invoke(popup);
+            require(resolutions[0]==2,"A checked right-click must revalidate the current tracks");
             write.invoke(state,Set.of(cueKey,anotherKey));
+            require(canOpen.invoke(bridge,anotherKey).equals(true) && canOpen.invoke(bridge,cueKey).equals(true)
+                && resolutions[0]==3,"Selection changes must invalidate the shared preview");
             open.invoke(bridge,cueKey,oldAnchor);
             require(expanded.invoke(popup).equals(true) && getAnchor.invoke(anchorSlot)==oldAnchor,
                 "CUE-only selection must open the shared native SaltUI popup at the clicked row");
             popupType.getMethod("dismiss").invoke(popup);
-            route.set(selection,null);
+            write.invoke(state,Set.of());
+            require(canOpen.invoke(bridge,cueKey).equals(false) && resolutions[0]==4,
+                "Rows with no selection must not resolve all selected tracks");
             write.invoke(state,Set.of(cueKey,normalKey));
+            require(canOpen.invoke(bridge,cueKey).equals(true),"A new mixed selection must be active");
+            route.set(selection,null);
             open.invoke(bridge,cueKey,oldAnchor);
             require(expanded.invoke(popup).equals(false),"Stopping the hook must reject an old row request");
         } finally {
             route.set(selection,prior);
         }
+        System.out.println("PASS checked rows share menu eligibility and revalidate the selection on right-click");
         System.out.println("PASS checked CUE row routes both pure and mixed selections into the host PopupState and pointer anchor slot");
     }
 
@@ -498,11 +591,16 @@ public class HostRegressionGate {
             var ctor=rows.getClass().getConstructor(List.class,Method.class,Class.class);
             Object reordered=ctor.newInstance(List.of(header,b,ordinary,header,a),field(rows,"key"),field(rows,"selectable"));
             Object filtered=ctor.newInstance(List.of(header,ordinary,a),field(rows,"key"),field(rows,"selectable"));
+            Method hinted=rows.getClass().getMethod("indexOf",Object.class,int.class);
+            require(hinted.invoke(reordered,first,4).equals(4) && hinted.invoke(reordered,first,1).equals(4)
+                && hinted.invoke(reordered,first,0).equals(4) && hinted.invoke(reordered,middle,50000).equals(2)
+                && hinted.invoke(filtered,last,1)==null,"A stale row position must fall back to the live selectable key");
             var update=range.getClass().getMethod("update",Object.class,rows.getClass());
             write.invoke(state,Set.of());
             press.invoke(range,state,first,false);
             update.invoke(range,state,reordered);
-            press.invoke(range,state,last,true);
+            Method hintedPress=range.getClass().getMethod("press",Object.class,String.class,boolean.class,int.class);
+            require(hintedPress.invoke(range,state,last,true,4).equals(true),"A stale position must still consume Shift");
             require(read.invoke(state).equals(new HashSet<>(ids)),"Shift must follow the anchor after reorder and skip headings");
             write.invoke(state,Set.of());
             update.invoke(range,state,filtered);
@@ -677,6 +775,73 @@ public class HostRegressionGate {
         System.out.println("PASS the real row scope feeds Ctrl+A and batch removal for CUE-only and mixed lists while preserving pointer behavior");
     }
 
+    public static final class SongsSink {
+        public static final SongsSink INSTANCE = new SongsSink();
+        final List<Integer> starts = new ArrayList<>();
+        final List<Long> positions = new ArrayList<>();
+        public void setPlaybackQueue(List<?> items,int index) {
+            require(items.size()==2 && items.stream().allMatch(it->it.getClass().getSimpleName().equals("PiscesMediaItem")),
+                "A mixed queue must contain both physical media items");
+            starts.add(index);
+        }
+        public void single(Object item) { throw new AssertionError("Lost the other source"); }
+        public void seek(long position) { positions.add(position); }
+        public void noop() {}
+    }
+
+    // Use the real host frame, track conversion and click handler. Only the native player is a sink.
+    static void verifyMixedFlacShuffle(Object hooks,Object page,Object target,Object projection,Object flac) throws Exception {
+        Field binding=target.getClass().getDeclaredField("playback");
+        binding.setAccessible(true);
+        Object old=binding.get(target);
+        Constructor<?> create=Arrays.stream(old.getClass().getDeclaredConstructors())
+            .filter(c->c.getParameterCount()==6).findFirst().orElseThrow();
+        create.setAccessible(true);
+        var sink=SongsSink.class;
+        Object playback=create.newInstance(field(old,"converter"),sink.getField("INSTANCE"),
+            sink.getMethod("single",Object.class),sink.getMethod("noop"),sink.getMethod("seek",long.class),sink.getMethod("noop"));
+        var lazy=playback.getClass().getDeclaredField("queue$delegate");
+        lazy.setAccessible(true);
+        lazy.set(playback,java.lang.reflect.Proxy.newProxyInstance(loader,new Class<?>[]{lazy.getType()},(proxy,m,a)->null));
+        Object order=singleton("spw.cue.CueSongOrder");
+        List<?> starts=(List<?>)target.getClass().getMethod("orderedStartCallbacks").invoke(target);
+        Method start=starts.stream().map(Method.class::cast).filter(method->method.getParameterCount()==3)
+            .findFirst().orElseThrow();
+        Class<?> frameType=type("com.xuncorp.voxzen.workshop.hooks.WorkshopMethodFrame");
+        Constructor<?> frame=frameType.getConstructors()[0];
+        MethodHandle original=MethodHandles.privateLookupIn(start.getDeclaringClass(),MethodHandles.lookup()).unreflect(start);
+        Object site=frame.getParameterTypes()[1].getConstructor(int.class,Method.class,MethodHandle.class).newInstance(1,start,original);
+        Method before=page.getClass().getDeclaredMethod("beforeOrderedStart",type("com.xuncorp.spw.workshop.api.hook.MethodHookParam"));
+        before.setAccessible(true);
+        Class<?> f0=type("kotlin.jvm.functions.Function0");
+        Object stop=callback(f0.getName(),a->{throw new AssertionError("Unexpected stop");});
+        Method step=order.getClass().getMethod("step",String.class,String.class,Path.class,int.class,Set.class,f0);
+        try {
+            binding.set(target,playback);
+            for (Object groups:List.of(projection,field(projection,"renderingGroups"))) {
+                SongsSink.INSTANCE.starts.clear();
+                SongsSink.INSTANCE.positions.clear();
+                Object call=frame.newInstance(hooks,site,null,new Object[]{groups,flac,false});
+                before.invoke(page,call);
+                require(Boolean.TRUE.equals(frameType.getMethod("isOriginalSkipped").invoke(call)),
+                    "The physical-only list must not replace the mixed Songs queue when a FLAC is clicked");
+                for (var mode:List.of("Random","Circle")) {
+                    for (var id:List.of("normal","source")) {
+                        require(Boolean.TRUE.equals(step.invoke(order,mode,id,null,1,Set.of(),stop)),
+                            "Both FLAC and CUE must keep the Songs cursor in "+mode);
+                    }
+                }
+                require(SongsSink.INSTANCE.starts.equals(List.of(0,1,0,1,0)) &&
+                    SongsSink.INSTANCE.positions.equals(List.of(0L,10000L,0L,10000L,0L)),
+                    "FLAC and the second CUE segment must be mutually reachable in both modes");
+            }
+        } finally {
+            binding.set(target,old);
+            order.getClass().getMethod("clear").invoke(order);
+        }
+        System.out.println("PASS mixed FLAC and CUE through real Songs click frames, shuffle and list loop");
+    }
+
     static void verifyBookletReturn(Object page,Object songs,List<?> rows,Object cue) throws Exception {
         Object mount=field(page,"mount");
         Class<?> flow=type("kotlinx.coroutines.flow.MutableStateFlow");
@@ -726,6 +891,9 @@ public class HostRegressionGate {
         List<?> playbackRows=(List<?>)field(songs,"playbackRows");
         Object firstCue=field(playbackRows.get(0),"cue"), secondCue=field(playbackRows.get(2),"cue");
         verifyBookletReturn(page,songs,playbackRows,secondCue);
+        Object flac=track(Path.of("independent.flac").toAbsolutePath(),"normal");
+        Object mixed=remap.invoke(page,List.of(group.newInstance(groupKey,List.of(flac,tracks.get(1)))),byKey,false);
+        verifyMixedFlacShuffle(hooks,page,target,mixed,flac);
         Method locate=songs.getClass().getMethod("locateKey",String.class,type("spw.cue.CueTrack"));
         locate.setAccessible(true);
         String firstKey=(String)locate.invoke(songs,"source",firstCue), secondKey=(String)locate.invoke(songs,"source",secondCue);
@@ -741,6 +909,22 @@ public class HostRegressionGate {
             "Reordering must preserve the distinct whole-audio and segment keys");
         Object reordered=remap.invoke(page,List.of(group.newInstance(groupKey,List.of(tracks.get(1),ordinary,tracks.get(0)))),
             byKey,false);
+        Object splitGroups=remap.invoke(page,List.of(group.newInstance(groupKey,List.of(ordinary,tracks.get(1))),
+            group.newInstance(groupKey,List.of(tracks.get(0)))),byKey,false);
+        for(Object view:List.of(songs,reordered,visibleWhole,splitGroups)) {
+            List<?> order=(List<?>)field(view,"playbackRows");
+            int pos=0;
+            for(Object batch:(List<?>)field(view,"entries"))for(Object row:(List<?>)field(batch,"rows")){
+                if(row.getClass().getSimpleName().equals("Cue")){
+                    require(field(row,"playbackIndex").equals(pos) &&
+                        field(order.get(pos),"cue")==field(field(row,"song"),"track"),
+                        "CUE click must use the matching logical row without counting group headings");
+                }
+                pos++;
+            }
+            require(pos==order.size(),"Row positions must cover the logical playback order");
+        }
+        System.out.println("PASS CUE click positions follow mixed rows across headings, visible whole files and reordering");
         verifyLocateLayouts(hooks,target,page,songs,reordered,visibleWhole,firstKey,secondKey);
         retainProjectionAcrossRefresh(hooks,page,group,songs,sourceOf(playbackRows.get(0)),ordinary);
         Object rendered=field(songs,"renderingGroups");
@@ -1671,7 +1855,9 @@ public class HostRegressionGate {
             Object catalog=singleton("spw.cue.HostCatalog");
             catalog.getClass().getMethod("prepare").invoke(catalog);
             verifyNativeAlbumText(catalog);
+            verifySaltUiBindings(plugin);
             nativeRowPalette();
+            verifyQueueSnapshots();
             for (String binding:List.of("HostCurrentPlayback","HostCueQueue","HostMiniSeekbar","HostMiniPlayerText",
                     "PlaybackCoverFallback$HostArtwork","NativeMiniPlayerCue$HostAlbumRow")) {
                 Constructor<?> constructor=type("spw.cue."+binding).getDeclaredConstructor();
@@ -1688,6 +1874,26 @@ public class HostRegressionGate {
             Class<?> playbackMonitor=type("com.xuncorp.voxzen.service.PlaybackMonitor");
             Method publishCover=type(playbackMonitor.getName()+"Kt").getMethod("updateImageBitmap",playbackMonitor,coverOwner,String.class);
             require(publishCover.getReturnType()==void.class,"Cover transition needs the native void publication point");
+            Class<?> info=type("org.jetbrains.skia.ImageInfo");
+            Class<?> bitmap=type("org.jetbrains.skia.Bitmap");
+            bitmap.getConstructor();
+            coverOwner.getConstructor(bitmap);
+            require(type("com.xuncorp.voxzen.service.PlaybackCoverContent").getMethod("getBitmap").getReturnType()==coverOwner,
+                "Native cover events must carry the host bitmap owner");
+            require(bitmap.getMethod("installPixels",info,byte[].class,int.class).getReturnType()==boolean.class &&
+                info.getField("Companion").getType().getMethod("makeS32",int.class,int.class,
+                    type("org.jetbrains.skia.ColorAlphaType")).getReturnType()==info, "Playback cover pixel bindings");
+            System.out.println("PASS native cover ownership and prepared Skia pixel upload");
+            Class<?> data=type("org.jetbrains.skia.Data");
+            Class<?> codec=type("org.jetbrains.skia.Codec");
+            require(data.getField("Companion").getType().getMethod("makeFromBytes",byte[].class,int.class,int.class).getReturnType()==data &&
+                codec.getField("Companion").getType().getMethod("makeFromData",data).getReturnType()==codec &&
+                codec.getMethod("getWidth").getReturnType()==int.class && codec.getMethod("getHeight").getReturnType()==int.class &&
+                bitmap.getMethod("allocPixels",info).getReturnType()==boolean.class &&
+                codec.getMethod("readPixels",bitmap).getReturnType()==codec &&
+                bitmap.getMethod("readPixels",info,int.class,int.class,int.class).getReturnType()==byte[].class,
+                "Scaled JPEG codec bindings");
+            System.out.println("PASS scaled external JPEG decoder bindings");
             verifyHookRegistration(catalog,publishCover);
             System.out.println("PASS playback cover notification accepts the Workshop hook");
             for(String name:List.of("gridCaller","artistCaller","songCaller")) {

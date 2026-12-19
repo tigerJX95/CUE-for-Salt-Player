@@ -31,6 +31,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
     private class Session {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val albumRefresh = AlbumCueRefresh()
+        val playbackLookup = PlaybackCueLookup()
         val configChanges = CoroutineChannel<ConfigHelper>(CoroutineChannel.CONFLATED)
         @Volatile var preferCueLyrics = false
         var configReady = false
@@ -197,7 +198,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
 
     private fun registerMiniPlayer(session: Session) {
         miniPlayerStatus = try {
-            miniPlayerCue = NativeMiniPlayerCue({ activeSession === session }, { songVisibility?.recovery?.value?.removedFromLibrary.orEmpty() }) { status ->
+            miniPlayerCue = NativeMiniPlayerCue(session.playbackLookup, { activeSession === session }, { songVisibility?.recovery?.value?.removedFromLibrary.orEmpty() }) { status ->
                 if (activeSession === session) miniPlayerStatus = status
             }
             miniPlayerStatus
@@ -459,7 +460,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
             else -> {
                 playbackCoverStatus = "已订阅播放状态，等待当前音频"
                 try {
-                    playbackCover = PlaybackCoverFallback({ activeSession === session }) { status ->
+                    playbackCover = PlaybackCoverFallback(session.playbackLookup, { activeSession === session }) { status ->
                         if (activeSession === session) playbackCoverStatus = status
                     }
                     return
@@ -520,8 +521,10 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
 
     private fun refreshAlbum(session: Session, ids: List<String>) {
         if (activeSession !== session || ids.isEmpty()) return
+        FolderCover.shared.clear()
         session.albumRefresh.request(ids)
         songPage?.refreshAlbum(ids)
+        session.playbackLookup.invalidate()
         miniPlayerCue?.refreshCue()
         playbackCover?.refreshAlbum(ids)
         window?.takeIf { it.isDisplayable }?.reloadManagedAlbum(ids)
@@ -639,6 +642,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
         } finally {
             runCatching { configSubscription?.close() }
             configSubscription = null
+            FolderCover.shared.clear()
             hideWholeTrack.value = false
             showCueSongs.value = true
             albumHook = null

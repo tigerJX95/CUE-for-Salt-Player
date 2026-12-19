@@ -202,6 +202,41 @@ class CueDiscoveryTest {
         assertTrue(CueDiscovery.refreshMatches(updated, setOf(audio)) { true }.isEmpty())
     }
 
+    @Test fun oneSheetCanServeAlbumRootAndDiscWithoutBeingParsedTwice() {
+        val root = folder()
+        val bonus = root.resolve("bonus.wav")
+        val disc = Files.createDirectory(root.resolve("CD1")).resolve("disc.wav")
+        val shared = Files.writeString(root.resolve("album.cue"), """
+            FILE "bonus.wav" WAVE
+            TRACK 01 AUDIO
+              INDEX 01 00:00:00
+            FILE "CD1/disc.wav" WAVE
+            TRACK 02 AUDIO
+              INDEX 01 00:00:00
+        """.trimIndent())
+        val sources = listOf(disc, bonus)
+        val matches = CueDiscovery.findAll(sources) { true }
+        assertSame(matches.getValue(bonus), matches.getValue(disc))
+        val local = cue("CD1/disc.cue", "disc.wav")
+        val refreshed = CueDiscovery.findAll(sources.reversed()) { true }
+        assertEquals(shared, refreshed.getValue(bonus).path)
+        assertEquals(local, refreshed.getValue(disc).path)
+    }
+
+    @Test fun reusedRootScanKeepsSeparateDiagnosticsForEachUnmatchedSource() {
+        val root = folder()
+        val local = root.resolve("bonus.wav")
+        val nested = Files.createDirectory(root.resolve("CD2")).resolve("disc.wav")
+        Files.writeString(root.resolve("album.cue"), "bad cue")
+        val issues = mutableMapOf<Path, CueDiscoveryIssue>()
+        fun scan() = CueDiscovery.findAll(listOf(local, nested), issues = issues) { true }
+        assertTrue(scan().isEmpty())
+        assertEquals(mapOf(local to CueDiscoveryIssue.UnreadableCue, nested to CueDiscoveryIssue.UnreadableCue), issues)
+        val shared = cue("album.cue", "CD2/disc.wav")
+        assertEquals(shared, scan().getValue(nested).path)
+        assertEquals(mapOf(local to CueDiscoveryIssue.NoMatchingTracks), issues)
+    }
+
     private fun folder(): Path = temp.root.toPath()
 
     private fun cue(name: String, audioName: String, charset: Charset = Charsets.UTF_8): Path =

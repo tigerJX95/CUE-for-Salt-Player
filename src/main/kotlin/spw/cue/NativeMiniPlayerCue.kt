@@ -38,6 +38,7 @@ import java.awt.EventQueue
 
 @OptIn(UnstableSpwWorkshopApi::class)
 internal class NativeMiniPlayerCue(
+    private val lookup: PlaybackCueLookup,
     private val active: () -> Boolean,
     private val removed: () -> Set<String> = { emptySet() },
     private val report: (String) -> Unit
@@ -294,9 +295,7 @@ internal class NativeMiniPlayerCue(
             return
         }
         val sheet = try {
-            runInterruptible(Dispatchers.IO) {
-                CueDiscovery.find(audio)?.sheet
-            }
+            lookup.find(item, audio)?.sheet
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {

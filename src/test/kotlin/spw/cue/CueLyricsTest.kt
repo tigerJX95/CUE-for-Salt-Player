@@ -127,5 +127,49 @@ class CueLyricsTest {
         assertNull(CueLyrics.load(media(audio)))
     }
 
+    @Test fun longTimelineKeepsThreeDigitMinutesMultipleTagsAndTranslationOrder() {
+        val audio = folder.newFile("Example.wav").toPath()
+        Files.writeString(audio.resolveSibling("Example.cue"), """
+            FILE "Example.wav" WAVE
+            TRACK 01 AUDIO
+              INDEX 01 00:00:00
+        """.trimIndent())
+        Files.writeString(audio.resolveSibling("Example.01.lrc"), """
+            [100:03.010][100:01.001]Example
+            [100:01.001]Translation
+            [100:02.100]Word<100:02.120> [100:02.234]text
+            [00:00.000]Start
+            [OfFsEt:-1]
+        """.trimIndent())
+        assertEquals("""
+            [00:00.001]Start
+            [100:01.002]Example
+            [100:01.002]Translation
+            [100:02.101]Word<100:02.121> [100:02.235]text
+            [100:03.011]Example
+        """.trimIndent(), CueLyrics.load(media(audio)))
+    }
+
+    @Test fun plainLinesPreserveLiteralBracketsAndDoNotReusePreviousTimestamps() {
+        val audio = folder.newFile("Example.wav").toPath()
+        Files.writeString(audio.resolveSibling("Example.cue"), """
+            FILE "Example.wav" WAVE
+            TRACK 01 AUDIO
+              INDEX 01 00:00:00
+        """.trimIndent())
+        Files.writeString(audio.resolveSibling("Example.01.lrc"), """
+            [00:01][00:02]One
+            [00:60]Invalid
+            [00:03]Two [chorus] <text>
+            [00:04]Three
+        """.trimIndent())
+        assertEquals("""
+            [00:01.000]One
+            [00:02.000]One
+            [00:03.000]Two [chorus] <text>
+            [00:04.000]Three
+        """.trimIndent(), CueLyrics.load(media(audio)))
+    }
+
     private fun media(audio: Path) = MediaItem("", "", "", "", audio.toString())
 }

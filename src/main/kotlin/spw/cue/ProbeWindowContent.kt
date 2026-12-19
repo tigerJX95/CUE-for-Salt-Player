@@ -1,18 +1,17 @@
 package spw.cue
 
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,55 +21,65 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.rememberScrollbarAdapter
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.moriafly.salt.ui.BasicButton
 import com.moriafly.salt.ui.Button
 import com.moriafly.salt.ui.ButtonAppearance
+import com.moriafly.salt.ui.ButtonDefaults
 import com.moriafly.salt.ui.ControlSize
+import com.moriafly.salt.ui.Icon
 import com.moriafly.salt.ui.SaltColors
 import com.moriafly.salt.ui.SaltConfigs
 import com.moriafly.salt.ui.SaltDynamicColors
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
+import com.moriafly.salt.ui.icons.Check
+import com.moriafly.salt.ui.icons.Close
+import com.moriafly.salt.ui.icons.SaltIcons
+import com.moriafly.salt.ui.icons.Uncheck
+import com.moriafly.salt.ui.lazy.LazyColumn
+import com.moriafly.salt.ui.lazy.layout.LazyLayoutCacheWindow
+import com.moriafly.salt.ui.lazy.rememberLazyListState
+import com.moriafly.salt.ui.rememberScrollState
+import com.moriafly.salt.ui.verticalScroll
 
 @Composable
 internal fun ProbeWindowTheme(content: @Composable (ProbeColors) -> Unit) {
     val host = probeHostTheme()
-    val colors = probeColors(isSystemInDarkTheme(), host)
-    val dark = colors.background.luminance() < .5f
+    val dark = host?.isDark ?: isSystemInDarkTheme()
+    val colors = remember(dark, host) { probeColors(dark, host) }
     val configs = remember(dark) { SaltConfigs.default(isDarkTheme = dark) }
     val palette = remember(colors, dark) {
         val defaults = if (dark) SaltColors.defaultDark() else SaltColors.defaultLight()
@@ -130,6 +139,7 @@ internal fun ProbeWindowContent(
     onRestoreHiddenSongs: (Set<String>?) -> Unit,
     onSeek: () -> Unit
 ) {
+    val panelShape = SaltTheme.shapes.medium
     val tracks = result?.sheet?.tracks.orEmpty()
     val managingAlbum = managedAlbumIds != null
     val recognition = if (diagnostics && !showingApi) remember(result?.albumRecognition, visibility, showCueSongs) {
@@ -137,7 +147,8 @@ internal fun ProbeWindowContent(
     } else null
     var copyStatus by remember(recognition?.text) { mutableStateOf("") }
     val viewKey = managedAlbumIds ?: result
-    var query by remember(viewKey) { mutableStateOf("") }
+    val search = remember(viewKey) { TextFieldState() }
+    val query = search.text.toString()
     var filter by remember(viewKey) { mutableStateOf(CueTrackStatusFilter.All) }
     val trackKeys = remember(tracks) { tracks.map(SongVisibility::key) }
     val managedKeys = remember(trackKeys, visibility.removedFromLibrary) {
@@ -185,7 +196,7 @@ internal fun ProbeWindowContent(
         }
 
         if (diagnostics) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 ProbeAction(
                     if (showingApi) "CUE 诊断" else "原生接口报告",
                     onClick = onShowApi
@@ -205,7 +216,7 @@ internal fun ProbeWindowContent(
                 }
             }
             if (showingApi) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     ProbeAction("开始歌曲页诊断", onClick = onDiagnoseSongs)
                     ProbeAction("本次试挂载分轨", onClick = onMountSongs)
                     ProbeAction("刷新报告", onClick = onRefreshReport)
@@ -224,8 +235,8 @@ internal fun ProbeWindowContent(
                         }
                         ProbeText(content, colors.text, 13, lines = Int.MAX_VALUE)
                     }
-                    VerticalScrollbar(
-                        rememberScrollbarAdapter(scroll),
+                    CueScrollbar(
+                        scroll,
                         Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(vertical = 6.dp)
                     )
                 }
@@ -249,21 +260,31 @@ internal fun ProbeWindowContent(
             if (managedKeys.isNotEmpty()) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
+                    var focused by remember { mutableStateOf(false) }
                     BasicTextField(
-                        value = query, onValueChange = { query = it }, enabled = !busy, singleLine = true,
+                        state = search, enabled = !busy, lineLimits = TextFieldLineLimits.SingleLine,
                         textStyle = SaltTheme.textStyles.main.copy(color = colors.text, fontSize = 14.sp),
-                        cursorBrush = SolidColor(colors.accent),
-                        modifier = Modifier.weight(1f).clip(panelShape).background(colors.panel)
-                            .border(1.dp, colors.border, panelShape).padding(horizontal = 12.dp, vertical = 9.dp)
+                        cursorBrush = SolidColor(colors.accentText),
+                        modifier = Modifier.weight(1f).onFocusChanged { focused = it.isFocused }
+                            .clip(panelShape).background(colors.panel)
+                            .border(if (focused) 2.dp else 1.dp, if (focused) colors.accentText else colors.border, panelShape)
+                            .padding(horizontal = 12.dp, vertical = 9.dp)
                             .semantics { contentDescription = "搜索曲名或艺术家" },
-                        decorationBox = { field ->
+                        decorator = { field ->
                             Box {
                                 if (query.isEmpty()) ProbeText("搜索曲名或艺术家", colors.secondary, 14)
                                 field()
                             }
                         }
                     )
-                    if (query.isNotEmpty()) ProbeAction("清除", enabled = !busy) { query = "" }
+                    if (query.isNotEmpty()) {
+                        BasicButton(
+                            onClick = { search.clearText() }, enabled = !busy,
+                            modifier = Modifier.size(30.dp),
+                            size = ControlSize.Small, contentPadding = PaddingValues(0.dp),
+                            colors = ButtonDefaults.colors(ButtonAppearance.Subtle)
+                        ) { Icon(SaltIcons.Close, "清除搜索", Modifier.size(16.dp)) }
+                    }
                     ProbeText("${filteredTracks.size} / ${managedKeys.size} 轨", colors.secondary, 12)
                 }
             }
@@ -275,7 +296,7 @@ internal fun ProbeWindowContent(
                     }
                     Box(Modifier.weight(1f))
                     ProbeAction("定位播放", enabled = !busy && playingIndex >= 0) {
-                        query = ""
+                        search.clearText()
                         filter = CueTrackStatusFilter.All
                         locateTarget = playingIndex
                         locateRevision += 1
@@ -288,13 +309,13 @@ internal fun ProbeWindowContent(
                         checkedKeys = filteredTracks.mapTo(linkedSetOf()) { trackKeys[it.index] }
                     }
                     ProbeAction("清除勾选", enabled = !busy && checkedKeys.isNotEmpty()) { checkedKeys = emptySet() }
-                    ProbeText("已勾选 ${checkedKeys.size} 轨 · 点击左侧方框可多选", colors.secondary, 13)
+                    ProbeText("已勾选 ${checkedKeys.size} 轨 · 点击左侧圆圈可多选", colors.secondary, 13)
                 }
             }
             if (visibility.hiddenInSongs.any { it !in visibility.removedFromLibrary }) {
                 val albumKeys = managedKeys.intersect(visibility.hiddenInSongs)
                 val recovery = cueRecoveryPlan(checkedKeys, filteredTracks, trackKeys, visibility)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     ProbeAction("恢复勾选分轨（${recovery.checked.size}）", enabled = !busy && recovery.checked.isNotEmpty()) {
                         onRestoreHiddenSongs(recovery.checked)
                         checkedKeys = emptySet()
@@ -337,15 +358,26 @@ internal fun ProbeWindowContent(
                         Box(Modifier.weight(1f)) {
                             LazyColumn(
                                 modifier = Modifier.fillMaxSize().padding(start = 6.dp, end = 14.dp),
-                                state = listState
+                                state = listState,
+                                cacheWindow = remember {
+                                    LazyLayoutCacheWindow(
+                                        aheadFraction = .5f, behindFraction = .25f, isNonScrollCachingEnabled = false
+                                    )
+                                }
                             ) {
-                                itemsIndexed(rows, key = { _, row ->
-                                    when (row) {
-                                        is CueWindowRow.Disc -> "disc:${row.audio}"
-                                        is CueWindowRow.Track -> row.key
+                                // The public count overload avoids inlining SaltUI desktop JVM 25
+                                // bytecode into the plugin's JVM 21 classes.
+                                items(
+                                    count = rows.size,
+                                    contentType = { rows[it] is CueWindowRow.Disc },
+                                    key = { index ->
+                                        when (val row = rows[index]) {
+                                            is CueWindowRow.Disc -> "disc:${row.audio}"
+                                            is CueWindowRow.Track -> row.key
+                                        }
                                     }
-                                }) { _, row ->
-                                    when (row) {
+                                ) { index ->
+                                    when (val row = rows[index]) {
                                         is CueWindowRow.Disc -> Row(
                                             Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically
@@ -371,8 +403,8 @@ internal fun ProbeWindowContent(
                                     }
                                 }
                             }
-                            VerticalScrollbar(
-                                rememberScrollbarAdapter(listState),
+                            CueScrollbar(
+                                listState,
                                 Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(vertical = 6.dp)
                             )
                         }
@@ -405,7 +437,7 @@ private fun ProbeTrackRow(
     onSelect: () -> Unit,
     onPlay: () -> Unit
 ) {
-    val shape = RoundedCornerShape(8.dp)
+    val shape = SaltTheme.shapes.small
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val background = when {
@@ -422,31 +454,28 @@ private fun ProbeTrackRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(Modifier.width(34.dp), contentAlignment = Alignment.CenterStart) {
-            Canvas(Modifier.size(28.dp).semantics { contentDescription = "勾选 ${track.title}" }
-                .toggleable(value = checked, enabled = enabled, role = Role.Checkbox) { onToggle() }) {
-                val inset = 3.dp.toPx()
-                val width = 1.5.dp.toPx()
-                val color = if (checked) colors.accent else colors.secondary
-                drawRoundRect(color, Offset(inset, inset), androidx.compose.ui.geometry.Size(size.width - inset * 2, size.height - inset * 2),
-                    androidx.compose.ui.geometry.CornerRadius(3.dp.toPx()), style = Stroke(width))
-                if (checked) {
-                    drawLine(color, Offset(size.width * .28f, size.height * .51f), Offset(size.width * .44f, size.height * .67f), width, StrokeCap.Round)
-                    drawLine(color, Offset(size.width * .44f, size.height * .67f), Offset(size.width * .74f, size.height * .34f), width, StrokeCap.Round)
-                }
-            }
+            Icon(
+                imageVector = if (checked) SaltIcons.Check else SaltIcons.Uncheck,
+                contentDescription = "勾选 ${track.title}",
+                tint = if (checked) colors.accentText else colors.secondary,
+                modifier = Modifier.size(30.dp).clip(CircleShape)
+                    .pointerHoverIcon(if (enabled) PointerIcon.Hand else PointerIcon.Default)
+                    .toggleable(value = checked, enabled = enabled, role = Role.Checkbox) { onToggle() }
+                    .padding(2.dp)
+            )
         }
         ProbeText(
             track.number.toString().padStart(2, '0'),
-            if (selected || playing) colors.accent else colors.secondary, 14, Modifier.width(46.dp),
+            if (selected || playing) colors.accentText else colors.secondary, 14, Modifier.width(46.dp),
             weight = if (selected) FontWeight.SemiBold else FontWeight.Normal
         )
         Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            ProbeText(track.title, if (playing) colors.accent else colors.text, 14, lines = 1, weight = FontWeight.Medium)
+            ProbeText(track.title, if (playing) colors.accentText else colors.text, 14, lines = 1, weight = FontWeight.Medium)
             val details = listOfNotNull(track.performer, visibilityLabel, "播放中".takeIf { playing }).joinToString(" · ")
             if (details.isNotEmpty()) ProbeText(details, colors.secondary, 12, lines = 1)
         }
         val duration = CuePlaybackWindow.from(track, sourceDuration)?.durationMs
-        TrackDurationCell(duration?.let(::formatCueTime) ?: "—", if (playing) colors.accent else colors.secondary)
+        TrackDurationCell(duration?.let(::formatCueTime) ?: "—", if (playing) colors.accentText else colors.secondary)
     }
 }
 
@@ -494,8 +523,6 @@ private fun ProbeText(
     )
 }
 
-private val panelShape = RoundedCornerShape(12.dp)
-
 @Immutable
 internal data class ProbeColors(
     val background: Color,
@@ -506,29 +533,51 @@ internal data class ProbeColors(
     val selected: Color,
     val accent: Color,
     val onAccent: Color,
+    val accentText: Color,
     val text: Color,
     val secondary: Color
 )
 
 internal fun probeColors(systemDark: Boolean, host: SongRowTheme?): ProbeColors {
-    val hostText = displayColor(host?.titleColor)
     val dark = host?.isDark ?: systemDark
-    val background = if (dark) Color(0xFF191A1C) else Color(0xFFF6F7F9)
-    val panel = if (dark) Color(0xFF222326) else Color.White
-    val text = hostText ?: if (dark) Color(0xFFF0F2F4) else Color(0xFF20252B)
-    val accent = displayColor(host?.accentColor) ?: if (dark) Color(0xFF42BFF5) else Color(0xFF006EA6)
+    val defaults = if (dark) SaltColors.defaultDark() else SaltColors.defaultLight()
+    val background = displayColor(host?.background)?.compositeOver(defaults.background) ?: defaults.background
+    // SaltUI card surfaces can be translucent. Flatten them against the window only once.
+    val panel = (host?.panel?.let { Color(it.toULong()) }?.takeIf { it != Color.Unspecified }
+        ?: defaults.subBackground).compositeOver(background)
+    val text = displayColor(host?.titleColor) ?: defaults.text
+    val accent = displayColor(host?.accentColor) ?: defaults.highlight
+    val selected = accent.copy(alpha = if (dark) .21f else .14f).compositeOver(panel)
+    val hover = text.copy(alpha = .085f).compositeOver(panel)
+    // Compute these once per palette, never per row. Keep the original accent for filled buttons.
+    val surfaces = listOf(background, panel, selected, hover)
+    fun readable(color: Color): Color {
+        val base = color.compositeOver(panel)
+        for (step in 0..10) {
+            val candidate = text.copy(alpha = step / 10f).compositeOver(base)
+            if (surfaces.all { contrast(candidate, it) >= 4.5f }) return candidate
+        }
+        return text
+    }
     return ProbeColors(
         background = background,
         panel = panel,
         header = text.copy(alpha = if (dark) .047f else .043f).compositeOver(panel),
         border = text.copy(alpha = if (dark) .15f else .12f).compositeOver(panel),
-        hover = text.copy(alpha = .085f).compositeOver(panel),
-        selected = accent.copy(alpha = if (dark) .21f else .14f).compositeOver(panel),
+        hover = hover,
+        selected = selected,
         accent = accent,
-        onAccent = if (accent.luminance() > .20f) Color(0xFF101316) else Color.White,
+        onAccent = if (contrast(Color.Black, accent) > contrast(Color.White, accent)) Color.Black else Color.White,
+        accentText = readable(accent),
         text = text,
-        secondary = displayColor(host?.detailColor) ?: if (dark) Color(0xFFBAC1C9) else Color(0xFF52606C)
+        secondary = readable(displayColor(host?.detailColor) ?: defaults.subText)
     )
+}
+
+private fun contrast(first: Color, second: Color): Float {
+    val a = first.luminance()
+    val b = second.luminance()
+    return (maxOf(a, b) + .05f) / (minOf(a, b) + .05f)
 }
 
 private fun displayColor(value: Long?): Color? = value?.let { Color(it.toULong()) }?.takeIf {

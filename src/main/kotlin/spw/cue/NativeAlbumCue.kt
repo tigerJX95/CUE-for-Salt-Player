@@ -6,6 +6,7 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -28,14 +29,21 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.moriafly.salt.ui.BasicButton
+import com.moriafly.salt.ui.ButtonAppearance
+import com.moriafly.salt.ui.ButtonDefaults
+import com.moriafly.salt.ui.ControlSize
+import com.moriafly.salt.ui.SaltTheme
 import com.xuncorp.spw.workshop.api.UnstableSpwWorkshopApi
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import com.xuncorp.spw.workshop.api.hook.MethodHookParam
+import java.awt.EventQueue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,7 +53,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
-import java.awt.EventQueue
 
 private val albumCueRowStyle = TextStyle(
     fontSize = 16.sp,
@@ -324,14 +331,16 @@ private fun AlbumCueActions(
 private fun AlbumCueAction(
     label: String, hint: String, interaction: MutableInteractionSource, onClick: () -> Unit
 ) {
-    NativeAlbumText(
-        label,
-        Modifier.pointerHoverIcon(PointerIcon.Hand)
-            .clickable(interactionSource = interaction, indication = null, onClickLabel = hint,
-                role = Role.Button, onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 8.dp),
-        singleLine = true
-    )
+    BasicButton(
+        onClick = onClick,
+        modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).semantics { contentDescription = hint },
+        size = ControlSize.Small,
+        colors = ButtonDefaults.colors(ButtonAppearance.Plain).copy(contentColor = SaltTheme.colors.text),
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+        interactionSource = interaction
+    ) {
+        NativeAlbumText(label, singleLine = true)
+    }
 }
 
 @Composable
