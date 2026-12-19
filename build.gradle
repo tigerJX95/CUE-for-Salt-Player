@@ -75,8 +75,56 @@ tasks.register('plugin', Zip) {
     }
 }
 
-// Test packages must pass the complete unit suite too.
-tasks.named('plugin') { dependsOn tasks.named('test') }
+// Keep both playback regressions independently runnable, including on machines without SPW.
+// A renamed, filtered-out or ignored case must not silently turn a gate green.
+def playbackGate = { String name, String label, List<String> cases ->
+    tasks.register(name, Test) {
+        group = 'verification'
+        description = label
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        useJUnit()
+        filter {
+            failOnNoMatchingTests = true
+            cases.each { includeTestsMatching("spw.cue." + it) }
+        }
+        def expected = cases.collect { 'spw.cue.' + it } as Set
+        def results = reports.junitXml.outputLocation
+        doLast {
+            def passed = [] as Set
+            results.get().asFileTree.matching { include 'TEST-*.xml' }.each { xml ->
+                new groovy.xml.XmlSlurper().parse(xml).testcase.each { item ->
+                    if (!item.skipped.size() && !item.failure.size() && !item.error.size()) {
+                        passed.add(item.@classname.text() + '.' + item.@name.text())
+                    }
+                }
+            }
+            def missing = expected - passed
+            if (missing) throw new GradleException("${label} missing or skipped cases: ${missing}")
+        }
+    }
+}
+
+def albumScope = playbackGate('songsAlbumScopeGate', 'Songs must not inherit an album loop', [
+    'SongsAlbumScopeTest.listLoopTraversesBothAlbumsAtNaturalEndsAndManualSkips',
+    'SongsAlbumScopeTest.shuffleLeavesTheOldAlbumAndCircleContinuesAtTheNewSong',
+    'CueSongOrderTest.multiDiscSubsetOrDifferentSourceOrderMustNotStandInForSongs',
+    'CueSongOrderTest.shuffleHistoryAndNaturalEndStayInSongsEvenAfterReturningFromTheBooklet',
+    'CueQueueContinuationTest.startingFromAnotherPageReplacesTheQueueEvenWhenBothPagesContainTheTarget',
+    'CueAlbumSequenceTest.nativeEndTakesTheNextAlbumDiscAndOnlyListLoopReturnsToItsFirstTrack'
+])
+def shuffleCoverage = playbackGate('songsShuffleCoverageGate', 'Songs shuffle must reach regular and CUE tracks (#26)', [
+    'SongsShuffleCoverageTest.ordinaryStartReachesEveryVisibleSegment',
+    'SongsShuffleCoverageTest.cueStartReachesEveryOrdinaryFile',
+    'CueSongOrderTest.everyIndependentFlacAndCueIsReachableFromEitherSideWithoutDoubleCountingTheImage',
+    'CueSongOrderTest.songsShuffleCrossesBetweenIndependentFlacAndCueAndKeepsItsPositionOnModeChange',
+    'CueSongOrderTest.shuffleButtonCanStartWithNoNativeRowsAndKeepsExplicitWholeClicksDistinct',
+    'CueShuffleTest.everyRandomSlotMatchesTheDistinctFilteredOrder'
+])
+
+// The release task also depends on plugin. Keep the full suite and the two named gates mandatory.
+tasks.named('check') { dependsOn albumScope, shuffleCoverage }
+tasks.named('plugin') { dependsOn tasks.named('test'), albumScope, shuffleCoverage }
 
 tasks.named('test') {
     systemProperty 'cue.releasedVersion', releasedVersion
