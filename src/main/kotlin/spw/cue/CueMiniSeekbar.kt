@@ -1,14 +1,11 @@
 package spw.cue
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,7 +20,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -36,10 +32,8 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalComposeUiApi::class)
@@ -141,12 +135,9 @@ internal fun CueMiniSeekbar(
         )
         (drag ?: hover)?.let { point ->
             val preview = (point.fraction * window.durationMs.toDouble()).toLong()
-            val background = if (color.luminance() > .5f) Color(0xff292929) else Color(0xffeeeeee)
             // Keep the preview in the parent scene so removing it cannot dispose a pointer target scene.
             Layout(modifier = Modifier.matchParentSize(), content = {
-                BasicText("${formatCueTime(preview)} / ${formatCueTime(window.durationMs)}",
-                    Modifier.background(background, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
-                    style = TextStyle(color = color, fontSize = 12.sp), maxLines = 1)
+                CueHint("${formatCueTime(preview)} / ${formatCueTime(window.durationMs)}")
             }) { measurables, bounds ->
                 val label = measurables.single().measure(Constraints(maxWidth = bounds.maxWidth))
                 val left = (point.x - label.width / 2).coerceIn(0, (bounds.maxWidth - label.width).coerceAtLeast(0))

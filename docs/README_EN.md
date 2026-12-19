@@ -4,15 +4,16 @@
 
 A desktop Salt Player plugin for external CUE sheets and CUE data embedded in FLAC files. Browse, search, and play individual tracks in Album Details and Songs.
 
-**Current version v1.2.0 · 2026-12-12**
+**Current version v1.3.0 · 2026-12-19**
 
-- **External lyrics for CUE tracks.** Supports WAV, FLAC, and APE with external CUE sheets, plus text and binary CUE data embedded in FLAC. Matches per-track `.lrc` files by audio filename and track number or by track number and title, then synchronizes them in the native lyrics view.
-- **Digital Disc booklet integration.** Browse and play CUE tracks in the booklet, following album order across discs. Leaving the booklet restores the Songs playback scope and preserves the current track and position.
-- **Native context menus and multiple selection.** Shift-click selects a range of songs and CUE tracks across groups without starting playback. Fixed Ctrl+A occasionally missing CUE tracks or failing to respond when full-length tracks were hidden. Mixed selections retain native song actions and add commands to hide or remove CUE tracks.
-- **Removal and reimport.** Removed tracks leave the library views and track manager. Reimporting the original audio brings the tracks back unchecked. Separately hidden tracks remain manageable under Hidden.
-- **Windows lock screen.** Fixed unresponsive track controls and stale titles and artists. Media information updates when switching between tracks in the same audio file.
-- **Songs refresh.** Fixed a brief flash of previously removed CUE tracks when importing a different batch of audio files.
-- **Shuffle and appearance.** Fixed shuffle skipping CUE tracks when starting from a regular song. Album track labels use the host’s SaltUI styling.
+- **Browsing and skipping in large libraries.** Fixed an issue that could limit shuffle or list loop to one album when Songs mixed standalone FLAC files and CUE tracks. Switching modes keeps the current position in the song list. Skipping reuses resolved paths when the queue items and their order are unchanged.
+- **Playing and selecting CUE tracks.** Clicking or Shift-clicking a track uses its position in the current list to reduce lookups. When you scroll after selecting all songs, rows share a single check for context menu availability. Right-clicking checks the current selection again before opening the menu.
+- **Playback bar artwork.** Salt Player’s own artwork takes priority when switching between regular songs and CUE tracks. The plugin can scale large external and embedded JPEGs during decoding. When you skip tracks, it stops reading the previous cover. Songs, Album Details and the playback bar share decoded folder artwork and combine simultaneous requests for the same file.
+- **Track manager.** Long lists preload nearby rows as you scroll. Click the circles to select tracks, use × to clear a search, or choose Locate playback to reset filters and jump to the current track.
+- **Controls and colors.** Album actions, the Songs locator and the playback time preview use Salt Player’s SaltUI components. Text contrast adapts to row backgrounds in light and dark themes.
+- **Embedded FLAC tracks.** Songs and the shuffle queue can reuse track lists from unchanged FLAC files when rebuilding the library or queue. This works for both text and binary CUESHEET data. Scans skip large lyrics and image payloads unrelated to track discovery.
+- **Shared CUE sheets.** When the album folder contains bonus audio as well as disc folders, a single scan can reuse the same CUE sheet for both. A matching sheet next to the audio still takes priority.
+- **External lyrics.** The plugin now looks for local CUE sheets and per-track lyrics in one pass. Lines with only a line timestamp skip word-level processing. See [Where to put CUE and LRC files](#where-to-put-cue-and-lrc-files) for single-disc and two-disc examples.
 
 [Version history](CHANGELOG_EN.md)
 
@@ -32,13 +33,13 @@ A CD rip can be stored as one audio file, with its track titles and start positi
 - **Playback controls.** The playback bar and Now Playing show the current track's title, artist, and track-relative progress. The Windows taskbar progress bar also follows the current CUE track. Sequential mode moves between adjacent CUE tracks and continues through the current queue after the source ends. Random mode selects individual CUE tracks and regular songs from that queue. Multi-disc albums can continue across disc boundaries.
 - **Artist credits and desktop titles.** Credits come from the track-level or album-level CUE `PERFORMER`, then the audio file or the library's album artist. Windows taskbar and Ubuntu Dock window titles follow the current track.
 - **Folder artwork.** When Salt Player has no artwork for the album, the plugin can use a cover image next to the audio file. For a multi-disc album, the header can also use artwork from the common parent folder of the disc folders.
-- **Digital Disc integration.** SPW Digital Disc v1.11.0 and later can play the eject animation when switching CUE tracks. Versions with artist signatures can also match signature images using the current CUE track’s performer and album credit.
+- **Digital Disc integration.** SPW Digital Disc v1.11.0 and later can play the eject animation when switching CUE tracks. Compatible booklet versions can list and play CUE tracks across discs. Returning to the primary view keeps your position and restores the Songs playback scope. Versions with artist signatures can also match signature images using the current CUE track’s performer and album credit.
 
 ## Installation and use
 
 1. Download the `.spmod` file from the [releases page](https://github.com/tigerJX95/CUE-for-Salt-Player/releases), import it in Salt Player's mod manager, and enable the plugin.
 2. Grant the requested shortcut, library read, and method and UI hook permissions.
-3. Add the album audio to the library. Place the external `.cue` next to the audio or in the parent album folder using the layout below. For embedded CUE data, add the FLAC file containing it.
+3. Follow the examples in [Where to put CUE and LRC files](#where-to-put-cue-and-lrc-files) and add the full audio files to the library.
 4. Open the album and select a CUE track in Album Details. You can also search by track title and play it from Songs.
 
 ### Playback highlighting and refreshing
@@ -49,11 +50,11 @@ After editing a title, artist, track count, timestamp, or album cover, choose **
 
 ### Shuffle and playback scope
 
-Select Random using Salt Player’s playback-mode control. Each playable CUE track and each regular song in the current native queue becomes one candidate; the current track is excluded from the immediate next choice. Reaching a CUE boundary and pressing Next both choose a candidate. Previous can return to a previously played track when history is available. Tracks only hidden from Songs remain playable from albums; tracks removed through the plugin are excluded from its shuffle candidates.
+In Songs, shuffle gives each regular song and each visible CUE track one slot. A full-length file with visible tracks gets no extra slot. Next skips the current song when another candidate is available. Previous can return to a song in the shuffle history. Removed CUE tracks are excluded.
 
-The candidate list is prepared in the background and reported under playback/queue diagnostics. Salt Player handles skipping while candidates are unavailable or the host integration is incompatible. The native queue still displays audio files.
+For example, an album with 20 standalone FLAC files and another with 10 visible CUE tracks give shuffle 30 candidates. Playback can move between the albums in either direction. Salt Player’s native queue still shows audio files.
 
-Starting from the main Songs page uses the Songs library queue. Sequential playback and list loop follow the current sort and search results. Shuffle draws from that queue. Regular songs, full-length entries, and CUE tracks each retain their position in the list. A full-length entry plays the entire file.
+Starting playback from Songs uses the sort order and search results at that point for list loop, sequential playback and shuffle. To play across the whole library, clear the search before starting playback. Selecting a full-length entry plays the entire file.
 
 Starting from Album Details builds a queue for that album. Sequential playback follows disc and track order and stops at the last track. List loop returns to the album’s first track, and shuffle draws only from the album.
 
@@ -91,11 +92,96 @@ Consecutive hide/remove operations accumulate their records. The recovery window
 
 Choose **Refresh CUE** (“重新识别 CUE”) in Album Details or **Manage tracks** to read that album’s CUE sheets again.
 
-## Where to put CUE sheets and artwork
+<a id="where-to-put-cue-sheets-and-artwork"></a>
+<a id="external-lyrics-for-cue-tracks"></a>
 
-Put `Album.flac`, `Album.cue`, and an optional `cover.png` in the same folder. The CUE `FILE` line should point to the audio file, for example `FILE "Album.flac" WAVE`. The plugin checks for a matching sheet with the same base name first, then for a unique matching sheet in the folder. It reads UTF-8, GBK, and UTF-16 with a byte order mark.
+## Where to put CUE and LRC files
 
-If no external sheet matches, the plugin reads the CUE embedded in the FLAC file. Text tags take priority and can supply track titles and artists. Binary CUESHEET blocks supply track numbers and positions. Those tracks are displayed as `TRACK 01`, `TRACK 02`, and so on.
+Add the **full audio files** to the Salt Player library. Track lyrics work with external CUE sheets for WAV, FLAC and APE, and with embedded text or binary CUE data in FLAC. An external `.cue` lists the start of each track. Keep each timestamped `.lrc` **next to its audio file**, even when two discs share a CUE sheet in the parent folder. Lyrics are optional.
+
+### Example 1 · One WAV file with a local CUE sheet
+
+Put these four files in the Sample Album folder. Each track in this example lasts eight seconds.
+
+| File | Purpose |
+| --- | --- |
+| `Sample Album.wav` | One recording containing both tracks |
+| `Sample Album.cue` | Audio filename, track titles and start times |
+| `Sample Album.01.lrc` | Lyrics for track 01, Sample Song One |
+| `Sample Album.02.lrc` | Lyrics for track 02, Sample Song Two |
+
+**Sample Album.cue**
+
+```cue
+PERFORMER "Sample Artist"
+TITLE "Sample Album"
+FILE "Sample Album.wav" WAVE
+  TRACK 01 AUDIO
+    TITLE "Sample Song One"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Sample Song Two"
+    INDEX 01 00:08:00
+```
+
+Choose one of these names for the lyrics of track 02. You only need one file per track.
+
+| Naming rule | Filename |
+| --- | --- |
+| Audio filename without its extension, plus track number (first choice) | `Sample Album.02.lrc` |
+| Track number and CUE title | `02. Sample Song Two.lrc` |
+| Artist, track number and CUE title | `Sample Artist - 02. Sample Song Two.lrc` |
+
+**Sample Album.02.lrc**
+
+```lrc
+[00:01.00]Sample Song Two, first line
+[00:05.00]Sample Song Two, second line
+```
+
+Start timestamps at each track's own `00:00`. Track 02 starts eight seconds into the WAV, so the first line appears at one second in the track and nine seconds in the WAV. The plugin converts the times and sends the lyrics to the native lyrics view through Workshop.
+
+### Example 2 · Two discs sharing one CUE sheet
+
+Create folders named `CD1` and `CD2` inside Sample Double Album. Add both audio files to the library. All paths below are relative to Sample Double Album.
+
+| Location | Files |
+| --- | --- |
+| Album folder | `Sample Double Album.cue` |
+| CD1 | `CD1/Disc1.wav`, `CD1/Disc1.01.lrc`, `CD1/Disc1.02.lrc` |
+| CD2 | `CD2/Disc2.wav`, `CD2/Disc2.03.lrc`, `CD2/Disc2.04.lrc` |
+
+**Sample Double Album.cue**
+
+```cue
+PERFORMER "Sample Artist"
+TITLE "Sample Double Album"
+FILE "CD1/Disc1.wav" WAVE
+  TRACK 01 AUDIO
+    TITLE "Sample Song One"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Sample Song Two"
+    INDEX 01 00:08:00
+FILE "CD2/Disc2.wav" WAVE
+  TRACK 03 AUDIO
+    TITLE "Sample Song Three"
+    INDEX 01 00:00:00
+  TRACK 04 AUDIO
+    TITLE "Sample Song Four"
+    INDEX 01 00:08:00
+```
+
+Track numbers must increase throughout a single CUE sheet. Each audio file has its own timeline. The first song on CD2 is `TRACK 03` here, so its lyrics go in `CD2/Disc2.03.lrc`. To start numbering at `01` on each disc, put a separate CUE sheet in each disc folder. Salt Player groups discs using the album information in the library.
+
+### If tracks or lyrics are missing
+
+- **No tracks.** Check the relative path, filename and extension in each `FILE` line. The plugin tries a matching sheet with the same base name first, then a unique matching sheet beside the audio, then a shared sheet above a disc folder. CUE sheets support UTF-8, GBK and UTF-16 with a byte order mark. After editing, choose **Refresh CUE** in Album Details.
+- **FLAC with embedded CUE data.** If an editor preserves both file size and modification time, use **Refresh CUE** in Album Details after editing tags. Add the FLAC file and keep the lyrics next to it. When no external sheet matches, the plugin reads embedded text first, then a binary CUESHEET block. If only track numbers and times are available, titles look like `TRACK 01`. Use the audio filename and track number for lyrics.
+- **Tracks appear without lyrics.** Check the timestamps, the audio folder and the `TRACK` number. Use the audio filename and track number to distinguish songs with the same title.
+- **Full-length lyrics still appear.** By default, the plugin supplies lyrics only when Salt Player finds none. Turn on **Prefer CUE track lyrics** and reload the audio. When matching track lyrics are available in this mode, tracks without their own lyrics stay blank.
+
+## Where to put artwork
 
 If Salt Player has no native cover, the plugin checks these filenames in order and skips images it cannot decode.
 
@@ -112,14 +198,6 @@ For recognized WAV+CUE files in Songs, whole-file and split entries check the au
 
 Album Details and the playback views can also use the shared cover in the album folder. Salt Player’s own artwork takes precedence in these views, with folder artwork filling in when it is unavailable.
 
-You can put separate CUE sheets in `Album/CD1/` and `Album/CD2/`, or put one shared sheet in `Album/` with entries such as `FILE "CD1/Disc1.wav" WAVE` and `FILE "CD2/Disc2.wav" WAVE`. A matching CUE sheet beside the audio has priority. Album Details groups discs according to the Salt Player library.
-
-## External lyrics for CUE tracks
-
-Place timestamped `.lrc` files next to the corresponding full-length audio. Start each file's timeline at that track's own `00:00`. The plugin matches `Artist - 02. Title.lrc` and `02. Title.lrc` against the CUE track number and title. If tracks share a number and title, use the audio filename to identify the correct disc. The plugin gives `Live.02.lrc` priority for the second track of `Live.wav` or `Live.flac`. It assembles the available lyrics on the audio timeline and passes them to Salt Player through the Workshop lyrics loader.
-
-By default, CUE lyrics are supplied when Salt Player finds no lyrics for the audio file. To give the track files priority, turn on **Prefer CUE track lyrics** and reload the audio. In priority mode, tracks without an external lyric file have no lyrics.
-
 ## Settings
 
 | Setting | Default | Behavior |
@@ -130,11 +208,11 @@ By default, CUE lyrics are supplied when Salt Player finds no lyrics for the aud
 
 ## Compatibility
 
-CUE v1.2.0 requires Salt Player 1.20.0.
+CUE v1.3.0 requires Salt Player 1.20.0.
 
 Windows Microsoft Store and Linux Steam installations also require Salt Player 1.20.0 from their respective channels.
 
-| Platform | Distribution channel | Salt Player version | v1.2.0 verification |
+| Platform | Distribution channel | Salt Player version | v1.3.0 verification |
 | --- | --- | --- | --- |
 | Windows | Steam | 1.20.0 | Host archive checks passed |
 
@@ -154,7 +232,7 @@ Use **JDK 25**. The Gradle Wrapper uses **Gradle 9.8.0**. Run the appropriate co
 | Windows | `build.cmd` |
 | Linux | `bash gradlew clean test plugin` |
 
-The build writes `build/libs/CUE_for_Salt_Player_v1.2.0.spmod`.
+The build writes `build/libs/CUE_for_Salt_Player_v1.3.0.spmod`.
 
 Licensed under the [MIT License](../LICENSE).
 

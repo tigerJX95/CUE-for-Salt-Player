@@ -44,42 +44,60 @@ internal object CueLyrics {
 
     private fun load(audio: Path, duration: Long?): String? {
         if (Thread.currentThread().isInterrupted || !Files.isRegularFile(audio)) return null
-        val files = findLyrics(audio).groupBy { it.number }
-        if (files.isEmpty()) return null
-        val tracks = CueDiscovery.find(audio)?.sheet?.tracks.orEmpty().filter { it.audio.parent == audio.parent }
-        val tracksByName = tracks.groupBy { TrackName(it.number, normalize(it.title)) }
+        val audioStem = audio.resolveSibling(audio.fileName.toString().substringBeforeLast('.'))
+        val files = mutableMapOf<Int, MutableList<LyricFile>>()
+        val cue = CueDiscovery.findForLyrics(audio) { path ->
+            val base = path.fileName.toString().dropLast(4)
+            val file = parseFileName(path, base, audioStem) ?: return@findForLyrics false
+            if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) return@findForLyrics false
+            files.getOrPut(file.number, ::mutableListOf).add(file)
+        } ?: return null
+        val tracks = cue.sheet.tracks.filter { it.audio.parent == audio.parent }
+        val tracksByName by lazy(LazyThreadSafetyMode.NONE) {
+            tracks.groupBy { TrackName(it.number, normalize(it.title)) }
+        }
         val lines = mutableListOf<Line>()
         var timelineSize = 0
         for (track in tracks) {
             if (Thread.currentThread().isInterrupted) return null
             if (track.audio != audio) continue
-            val candidates = files[track.number].orEmpty()
-            val trackName = TrackName(track.number, normalize(track.title))
-            val file = matchLyrics(track, trackName.title, tracksByName.getValue(trackName), candidates) ?: continue
+            val candidates = files[track.number] ?: continue
+            val file = if (candidates.size == 1 && candidates[0].title == null) {
+                candidates[0].path
+            } else {
+                val name = TrackName(track.number, normalize(track.title))
+                matchLyrics(track, name.title, tracksByName.getValue(name), candidates) ?: continue
+            }
             val window = CuePlaybackWindow.from(track, (duration ?: MAX_TIME_MS).coerceAtMost(MAX_TIME_MS))
                 ?: continue
             val text = read(file) ?: continue
-            val offset = text.lineSequence().firstNotNullOfOrNull {
+            val offset = if (!text.contains("[offset:", ignoreCase = true)) 0 else text.lineSequence().firstNotNullOfOrNull {
                 offsetTag.matchEntire(it.trim())?.groupValues?.get(1)?.toIntOrNull()
             } ?: 0
             val before = lines.size
+            // Reuse one buffer for the occasional line with several time tags.
+            val positions = ArrayList<Long>(2)
             for (raw in text.lineSequence()) {
+                if (Thread.currentThread().isInterrupted) return null
                 val row = raw.trimStart()
+                if (!row.startsWith('[')) continue
                 var stamp = lineTime.matchAt(row, 0) ?: continue
                 var cursor: Int
-                val positions = mutableListOf<Long>()
+                positions.clear()
                 while (true) {
                     time(stamp.groupValues, 1)?.let { positions.add(it - offset) }
                     cursor = stamp.range.last + 1
+                    if (row.getOrNull(cursor) != '[') break
                     stamp = lineTime.matchAt(row, cursor) ?: break
                 }
                 val body = row.substring(cursor).trim()
+                val hasWordTags = '<' in body || '[' in body
                 for (local in positions) {
                     if (local !in 0 until window.durationMs) continue
                     timelineSize += body.length + 20
                     if (timelineSize > MAX_TIMELINE_CHARS) return null
                     val position = window.startMs + local
-                    val adjusted = wordTime.replace(body) { token ->
+                    val adjusted = if (!hasWordTags) body else wordTime.replace(body) { token ->
                         val groups = token.groupValues
                         val open = groups[1]
                         val close = groups[5]
@@ -96,7 +114,15 @@ internal object CueLyrics {
         }
         if (lines.none { it.text.isNotBlank() }) return null
         // Stable sorting preserves primary and translation lines with the same timestamp.
-        return lines.sortedBy { it.position }.joinToString("\n") { "[" + format(it.position) + "]" + it.text }
+        lines.sortBy { it.position }
+        return buildString(timelineSize) {
+            for (line in lines) {
+                if (isNotEmpty()) append('\n')
+                append('[')
+                appendTime(line.position)
+                append(']').append(line.text)
+            }
+        }
     }
 
     private fun matchLyrics(
@@ -112,23 +138,6 @@ internal object CueLyrics {
         val artist = track.performer.artistName()?.let(::normalize) ?: return null
         if (sameNameTracks.count { it.performer.artistName()?.let(::normalize) == artist } != 1) return null
         return named.singleOrNull { it.artist == artist }?.path
-    }
-
-    private fun findLyrics(audio: Path): List<LyricFile> {
-        val folder = audio.parent ?: return emptyList()
-        val audioStem = folder.resolve(audio.fileName.toString().substringBeforeLast('.'))
-        val files = mutableListOf<LyricFile>()
-        Files.newDirectoryStream(folder).use { entries ->
-            for (path in entries) {
-                if (Thread.currentThread().isInterrupted) return emptyList()
-                val name = path.fileName.toString()
-                if (!name.endsWith(".lrc", ignoreCase = true)) continue
-                val base = name.dropLast(4)
-                val candidate = parseFileName(path, base, audioStem) ?: continue
-                if (Files.isRegularFile(path, NOFOLLOW_LINKS)) files.add(candidate)
-            }
-        }
-        return files
     }
 
     private fun parseFileName(path: Path, base: String, audioStem: Path): LyricFile? {
@@ -168,10 +177,18 @@ internal object CueLyrics {
         return minutes * 60_000 + seconds * 1_000 + millis
     }
 
-    private fun format(time: Long): String {
-        val minutes = (time / 60_000).toString().padStart(2, '0')
-        val seconds = (time / 1_000 % 60).toString().padStart(2, '0')
-        val millis = (time % 1_000).toString().padStart(3, '0')
-        return "$minutes:$seconds.$millis"
+    private fun format(time: Long) = buildString(10) { appendTime(time) }
+
+    private fun StringBuilder.appendTime(time: Long) {
+        val minutes = time / 60_000
+        val seconds = time / 1_000 % 60
+        val millis = time % 1_000
+        if (minutes < 10) append('0')
+        append(minutes).append(':')
+        if (seconds < 10) append('0')
+        append(seconds).append('.')
+        if (millis < 100) append('0')
+        if (millis < 10) append('0')
+        append(millis)
     }
 }

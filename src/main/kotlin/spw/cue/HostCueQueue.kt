@@ -49,9 +49,20 @@ internal class HostCueQueue {
     data class Source(val index: Int, val media: Any, val id: String, val audio: Path?)
     data class Snapshot(val items: List<Any>, val sources: List<Source>)
 
-    fun snapshot(state: Any): Snapshot {
+    // Only reuse identities on hosts where a media item's ID and path cannot be changed in place.
+    private val immutableMedia = Modifier.isFinal(media.modifiers) && media.declaredFields.all {
+        Modifier.isStatic(it.modifiers) || Modifier.isFinal(it.modifiers) && it.type == String::class.java
+    }
+
+    fun snapshot(state: Any): Snapshot = snapshot(state, null)
+
+    fun snapshot(state: Any, previous: Snapshot?): Snapshot {
         val wrapped = fields[1].invoke(state) as List<*>
         check(wrapped.size <= 100_000) { "当前播放队列过大" }
+        if (immutableMedia && previous != null && wrapped.size == previous.items.size) {
+            var index = 0
+            if (wrapped.all { entry.invoke(it) === previous.items[index++] }) return previous
+        }
         val items = wrapped.map { checkNotNull(entry.invoke(it)).also { item -> check(media.isInstance(item)) } }
         val sources = items.mapIndexed { index, item ->
             Source(index, item, mediaFields[0].invoke(item) as String,
@@ -61,6 +72,8 @@ internal class HostCueQueue {
     }
 
     fun snapshot(): Snapshot? = flow.value?.let(::snapshot)
+
+    fun matches(expected: Snapshot): Boolean = flow.value?.let { snapshot(it, expected) } == expected
 
     fun currentIndex(): Int? = flow.value?.let { fields[2].invoke(it) as Int }
 

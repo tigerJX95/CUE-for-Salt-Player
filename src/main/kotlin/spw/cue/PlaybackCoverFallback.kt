@@ -1,8 +1,5 @@
 package spw.cue
 
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asSkiaBitmap
-import androidx.compose.ui.graphics.toComposeImageBitmap
 import com.xuncorp.spw.workshop.api.UnstableSpwWorkshopApi
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import kotlinx.coroutines.CancellationException
@@ -24,23 +21,25 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal fun readPlaybackCover(
-    audio: Path, cache: FolderCover.DecodedCache? = null, libraryArtwork: () -> ByteArray? = { null }
+    audio: Path, cache: FolderCover.DecodedCache? = null,
+    cue: LocatedCue? = CueDiscovery.find(audio), libraryArtwork: () -> ByteArray? = { null }
 ): BufferedImage? {
-    val cue = CueDiscovery.find(audio) ?: return null
+    if (cue == null) return null
     return FolderCover.loadSong(audio, cache = cache, cueFile = cue.path)
         ?: libraryArtwork()?.let { FolderCover.decodeEmbedded(it, 512) }
 }
 
 @OptIn(UnstableSpwWorkshopApi::class)
 internal class PlaybackCoverFallback(
+    private val lookup: PlaybackCueLookup,
     private val active: () -> Boolean,
     private val report: (String) -> Unit
 ) : AutoCloseable {
     private val playback = HostCurrentPlayback()
     private val host = HostArtwork()
     private val stopped = AtomicBoolean()
-    private val transition = PlaybackCoverTransition<BufferedImage>()
-    private val folderCovers = FolderCover.DecodedCache()
+    private val transition = PlaybackCoverTransition<PlaybackCoverPixels>()
+    private val folderCovers = FolderCover.shared
     private val refresh = MutableStateFlow<Refresh?>(null)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var published: Published? = null
@@ -56,7 +55,12 @@ internal class PlaybackCoverFallback(
                 if (nativeCover != null) {
                     transition.nativePublished()
                 } else {
-                    skip = transition.interceptMissing(item, audioOf(item) != null) { image ->
+                    val audio = audioOf(item)
+                    val canRead = item != null && audio != null && !lookup.ordinary(item, audio)
+                    if (canRead && transition.needsLookup(item)) {
+                        refresh.value = Refresh(item, force = false)
+                    }
+                    skip = transition.interceptMissing(item, canRead) { image ->
                         publish(service, checkNotNull(item), image)
                     }
                 }
@@ -89,7 +93,10 @@ internal class PlaybackCoverFallback(
             }.distinctUntilChanged().collectLatest { (item, request) ->
                 guarded {
                     if (!running()) return@guarded
-                    if (item == null) clearPublished() else follow(item, refreshCover = request != null)
+                    if (item == null) {
+                        lookup.invalidate()
+                        clearPublished()
+                    } else follow(item, refreshCover = request?.force == true)
                 }
             }
         }
@@ -127,19 +134,42 @@ internal class PlaybackCoverFallback(
         }
     }
 
+    private fun useCurrentNativeCover(item: Any): Boolean {
+        // Without the monitor hook a later clear cannot restart a skipped lookup.
+        if (monitorHook == null) return false
+        val service = host.service()
+        synchronized(host.lock.get(service)) {
+            if (playback.current.value !== item || !running()) return false
+            val owner = host.owner.get(service) ?: return false
+            if (ownedFallback(service, owner) != null) return false
+            val cover = host.events.replayCache.lastOrNull() ?: return false
+            val id = playback.id.invoke(item) as? String ?: return false
+            if (id.isBlank() || host.sourceId(cover) != id || host.bitmap(cover) !== owner) return false
+            transition.useNative(item)
+            return true
+        }
+    }
+
     private suspend fun follow(item: Any, refreshCover: Boolean) {
         val audio = audioOf(item)
         report("正在查找当前音频的同目录封面")
         val image = try {
-            audio?.let {
+            audio?.let { path ->
+                val cue = lookup.find(item, path)
+                if (!refreshCover) {
+                    if (cue == null) return@let null
+                    if (useCurrentNativeCover(item)) {
+                        report("已保留播放器原生封面")
+                        return
+                    }
+                }
                 runInterruptible(Dispatchers.IO) {
-                    if (refreshCover) folderCovers.invalidateSong(it)
-                    readPlaybackCover(it, folderCovers) {
+                    readPlaybackCover(path, folderCovers, cue) {
                         val id = playback.id.invoke(item) as? String
                         id?.takeIf(String::isNotBlank)?.let { trackId ->
                             WorkshopApi.library.getCoverById(trackId).toCompletableFuture().get(5, TimeUnit.SECONDS)
                         }
-                    }
+                    }?.let(folderCovers::pixels)
                 }
             }
         } catch (error: CancellationException) {
@@ -177,8 +207,8 @@ internal class PlaybackCoverFallback(
 
     // Called under the cover lock. The native loader closes the old owner after its callback.
     // A refresh that replaces a fallback still installed in the owner slot releases it here.
-    private fun publish(service: Any, item: Any, image: BufferedImage?) {
-        val fallback = image?.let { host.createOwner(it.toComposeImageBitmap()) }
+    private fun publish(service: Any, item: Any, image: PlaybackCoverPixels?) {
+        val fallback = image?.let(host::createOwner)
         if (!running() || playback.current.value !== item) {
             fallback?.close()
             return
@@ -254,7 +284,7 @@ internal class PlaybackCoverFallback(
     }
 
     private data class Published(val service: Any, val image: AutoCloseable)
-    private class Refresh(val item: Any)
+    private class Refresh(val item: Any, val force: Boolean = true)
 
     private class HostArtwork {
         private val playbackService = HostCatalog.type("com.xuncorp.voxzen.service.PlaybackService")
@@ -299,8 +329,15 @@ internal class PlaybackCoverFallback(
 
         fun service(): Any = checkNotNull(serviceField.get(null))
 
-        fun createOwner(image: ImageBitmap): AutoCloseable =
-            ownerConstructor.newInstance(image.asSkiaBitmap()) as AutoCloseable
+        fun createOwner(image: PlaybackCoverPixels): AutoCloseable {
+            val bitmap = image.newBitmap()
+            try {
+                return ownerConstructor.newInstance(bitmap) as AutoCloseable
+            } catch (failure: Throwable) {
+                bitmap.close()
+                throw failure
+            }
+        }
 
         fun publish(service: Any, image: AutoCloseable?, sourceId: String?) {
             owner.set(service, image)

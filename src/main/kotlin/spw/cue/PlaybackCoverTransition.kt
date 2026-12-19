@@ -6,6 +6,21 @@ internal class PlaybackCoverTransition<T : Any> {
 
     private var resolved: Resolved<T>? = null
     private var deferredClear = false
+    private var nativeOnly: Any? = null
+
+    // Called only when the host owns a confirmed image for this item. If a later
+    // native refresh clears it, the skipped fallback must run exactly once.
+    fun useNative(item: Any) {
+        resolved = null
+        deferredClear = false
+        nativeOnly = item
+    }
+
+    fun needsLookup(item: Any): Boolean {
+        if (nativeOnly !== item) return false
+        nativeOnly = null
+        return true
+    }
 
     fun interceptMissing(item: Any?, canRead: Boolean, publish: (T) -> Unit): Boolean {
         if (item == null || !canRead) {
@@ -28,6 +43,7 @@ internal class PlaybackCoverTransition<T : Any> {
         replaceFallback: Boolean = false, publish: (T?) -> Unit
     ): Boolean {
         if (current !== item) return false
+        nativeOnly = null
         resolved = Resolved(item, cover)
         val shouldPublish = !nativeHasCover && (cover != null || deferredClear || replaceFallback)
         deferredClear = false
@@ -47,6 +63,7 @@ internal class PlaybackCoverTransition<T : Any> {
     }
 
     fun reset(): Boolean {
+        nativeOnly = null
         val clear = deferredClear
         resolved = null
         deferredClear = false

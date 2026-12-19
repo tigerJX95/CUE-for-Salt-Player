@@ -1,7 +1,6 @@
 package spw.cue
 
 import java.awt.image.BufferedImage
-import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
@@ -9,36 +8,94 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
+import java.util.concurrent.CancellationException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import javax.imageio.ImageIO
-import javax.imageio.stream.FileImageInputStream
 import javax.imageio.stream.ImageInputStream
-import javax.imageio.stream.MemoryCacheImageInputStream
 
 internal object FolderCover {
     private const val MAX_COVER_BYTES = 32 * 1024 * 1024
     private val names = listOf("cover.png", "cover.jpg", "cover.jpeg", "folder.png", "folder.jpg", "folder.jpeg")
 
-    // Used by the playback collector. Cache decoded files, not missing covers or library lookups.
-    class DecodedCache {
+    val shared = DecodedCache()
+
+    // Only external files have a reliable stamp. Never retain a native bitmap or a library response.
+    class DecodedCache(private val decodeFile: (Path, Int) -> BufferedImage? = ::readFile) {
         private data class Stamp(val size: Long, val modified: FileTime, val created: FileTime, val fileKey: Any?)
-        private data class Entry(val stamp: Stamp, val image: BufferedImage)
-        private val images = LinkedHashMap<Pair<Path, Int>, Entry>(8, 0.75f, true)
+        private class Entry(val image: BufferedImage) {
+            val playbackPixels by lazy { PlaybackCoverPixels.prepare(image) }
+            val thumbnail by lazy { fit(192) }
+
+            fun fit(limit: Int): BufferedImage {
+                val size = maxOf(image.width, image.height)
+                if (size <= limit) return image
+                return image.resizeCover(maxOf(1, image.width * limit / size), maxOf(1, image.height * limit / size))
+            }
+        }
+        private class Slot(val stamp: Stamp) {
+            val result = CompletableFuture<Entry?>()
+        }
+        private val images = LinkedHashMap<Pair<Path, Int>, Slot>(8, 0.75f, true)
+
+        fun pixels(image: BufferedImage): PlaybackCoverPixels {
+            val entry = synchronized(images) {
+                images.values.firstNotNullOfOrNull { slot -> slot.result.getNow(null)?.takeIf { it.image === image } }
+            }
+            return entry?.playbackPixels ?: PlaybackCoverPixels.prepare(image)
+        }
+
+        fun clear() = synchronized(images) { images.clear() }
 
         fun invalidateSong(audio: Path) {
             val directory = audio.parent ?: return
-            val shared = discAlbumDirectory(directory)
-            images.keys.removeAll { (path, _) -> path.parent == directory || path.parent == shared }
+            val album = discAlbumDirectory(directory)
+            synchronized(images) {
+                images.keys.removeAll { (path, _) -> path.parent == directory || path.parent == album }
+            }
         }
 
         fun read(path: Path, maxSize: Int, attrs: BasicFileAttributes): BufferedImage? {
-            val key = path to maxSize
+            val key = path to maxOf(512, maxSize)
             val stamp = Stamp(attrs.size(), attrs.lastModifiedTime(), attrs.creationTime(), attrs.fileKey())
-            images[key]?.takeIf { it.stamp == stamp }?.let { return it.image }
-            images.remove(key)
-            val image = readFile(path, maxSize) ?: return null
-            if (images.size == 8) images.remove(images.keys.first())
-            images[key] = Entry(stamp, image)
-            return image
+            while (true) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                var owner = false
+                val slot = synchronized(images) {
+                    images[key]?.takeIf { it.stamp == stamp } ?: Slot(stamp).also {
+                        images[key] = it
+                        owner = true
+                    }
+                }
+                // One IO worker decodes. A cancelled waiter never cancels another page's read.
+                if (owner) {
+                    val entry = try {
+                        val image = decodeFile(path, key.second)
+                        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                        image?.let(::Entry)
+                    } catch (failure: Throwable) {
+                        synchronized(images) { images.remove(key, slot) }
+                        if (failure is InterruptedException) slot.result.cancel(false)
+                        else slot.result.completeExceptionally(failure)
+                        throw failure
+                    }
+                    synchronized(images) {
+                        if (entry == null) images.remove(key, slot)
+                        slot.result.complete(entry)
+                        // Refresh can detach the slot during decoding. Never reinsert it.
+                        if (images.values.count { it.result.isDone } > 8)
+                            images.remove(images.entries.first { it.value.result.isDone }.key)
+                    }
+                }
+                val entry = try {
+                    slot.result.get() ?: return null
+                } catch (_: CancellationException) {
+                    continue // The owner was interrupted. A remaining reader can take over.
+                } catch (error: ExecutionException) {
+                    throw error.cause ?: error
+                }
+                return if (maxSize == 192) entry.thumbnail else entry.fit(maxSize)
+            }
         }
     }
 
@@ -98,8 +155,7 @@ internal object FolderCover {
         if (Thread.currentThread().isInterrupted) throw InterruptedException()
         val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
         if (!attrs.isRegularFile || attrs.size() !in 1..MAX_COVER_BYTES.toLong()) null
-        else if (cache == null) readFile(path, maxSize)
-        else cache.read(path, maxSize, attrs)
+        else (cache ?: shared).read(path, maxSize, attrs)
     } catch (_: IOException) {
         null
     } catch (_: RuntimeException) {
@@ -107,21 +163,38 @@ internal object FolderCover {
     }
 
     private fun readFile(path: Path, maxSize: Int): BufferedImage? =
-        FileImageInputStream(path.toFile()).use { decode(it, maxSize, folderImage = true) }
+        CoverInput(path).use { decode(it, maxSize) }
 
     fun decodeEmbedded(bytes: ByteArray, maxSize: Int): BufferedImage? {
         if (bytes.size !in 1..MAX_COVER_BYTES) return null
-        return MemoryCacheImageInputStream(ByteArrayInputStream(bytes)).use { decode(it, maxSize, folderImage = false) }
+        return CoverInput(bytes).use { decode(it, maxSize, bytes) }
     }
 
-    private fun decode(input: ImageInputStream, maxSize: Int, folderImage: Boolean): BufferedImage? {
+    private fun decode(input: ImageInputStream, maxSize: Int, embedded: ByteArray? = null): BufferedImage? {
+        try {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            val image = readImage(input, maxSize, embedded)
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            return image
+        } catch (failure: IOException) {
+            // ImageIO can wrap interrupted reads in IIOException. Let another page retry
+            // instead of treating the cancellation as a broken or missing cover.
+            if (Thread.currentThread().isInterrupted) throw InterruptedException().apply { initCause(failure) }
+            throw failure
+        }
+    }
+
+    private fun readImage(input: ImageInputStream, maxSize: Int, embedded: ByteArray?): BufferedImage? {
         val reader = ImageIO.getImageReaders(input).asSequence().firstOrNull() ?: return null
         return try {
-            if (folderImage && reader.formatName.lowercase() !in setOf("png", "jpeg")) return null
-            reader.setInput(input, true, true)
+            if (embedded == null && reader.formatName.lowercase() !in setOf("png", "jpeg")) return null
+            reader.setInput(input, embedded != null, true)
             val size = maxOf(reader.getWidth(0), reader.getHeight(0))
             if (size !in 1..8_192) return null
             val sample = (size + maxSize - 1) / maxSize
+            if (size > 1024 && sample >= 2 && reader.formatName.equals("jpeg", true)) {
+                ScaledJpeg.read(input, reader.getWidth(0), reader.getHeight(0), sample, embedded)?.let { return it }
+            }
             reader.read(0, reader.defaultReadParam.apply { setSourceSubsampling(sample, sample, 0, 0) })
         } finally {
             reader.dispose()

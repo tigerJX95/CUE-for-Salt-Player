@@ -6,6 +6,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackCoverTransitionTest {
+    @Test fun nativeArtworkCanSkipLoadingAndRequestOneFallbackAfterALaterClear() {
+        val state = PlaybackCoverTransition<String>()
+        val item = Any()
+        val previous = Any()
+        val events = mutableListOf<String?>()
+        state.complete(previous, previous, "old", true, publish = events::add)
+        state.useNative(item)
+        assertFalse(state.needsLookup(previous))
+        assertFalse(state.restoreAfterNativeClear(previous, events::add))
+        assertTrue(state.needsLookup(item))
+        assertTrue(state.interceptMissing(item, true, events::add))
+        assertFalse(state.needsLookup(item))
+        assertTrue(events.isEmpty())
+        state.complete(item, item, "new", false, publish = events::add)
+        assertEquals(listOf("new"), events)
+        state.useNative(item)
+        state.reset()
+        assertFalse(state.needsLookup(item))
+    }
+
     @Test fun defersTheNativeClearAndPublishesTheNewCoverDirectly() {
         val transition = PlaybackCoverTransition<String>()
         val item = Any()

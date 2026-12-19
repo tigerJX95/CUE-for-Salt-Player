@@ -49,6 +49,32 @@ class CueQueueContinuationTest {
         assertEquals(ordinary, nextCueQueueSource(scoped, 0, 1, "CircleEnd", setOf(SongVisibility.key(nextFirst), SongVisibility.key(nextLast))))
     }
 
+    @Test fun navigationPreservesSourceOrderAndSegmentOrderAcrossGapsAndWraps() {
+        val other = Path.of("CD2.wav")
+        val all = listOf(segment(first.copy(audio = other), 7), entries.first(), entries.last().copy(sourceIndex = 3),
+            entries[1], segment(last.copy(audio = other), 7))
+        for (mask in 0 until (1 shl all.size)) {
+            val removed = all.filterIndexed { i, _ -> mask and (1 shl i) != 0 }.map { it.key }.toSet()
+            val sorted = all.filter { it.track == null || it.key !in removed }.sortedBy { it.sourceIndex }
+            for (current in -1..8) for (direction in listOf(-1, 1)) for (mode in listOf("Circle", "CircleEnd")) {
+                val order = if (direction > 0) sorted else sorted.asReversed()
+                val expected = order.firstOrNull { (it.sourceIndex - current) * direction > 0 }
+                    ?: order.firstOrNull().takeIf { mode == "Circle" }
+                assertSame(expected, nextCueQueueSource(all, current, direction, mode, removed))
+            }
+        }
+    }
+
+    @Test fun queueWithOnlyRemovedSegmentsHasNoLoopTarget() {
+        val rows = entries.take(2)
+        val removed = rows.map { it.key }.toSet()
+        for (direction in listOf(-1, 1)) {
+            assertNull(nextCueQueueSource(rows, 0, direction, "Circle", removed))
+            assertSame(if (direction > 0) rows.first() else rows.last(),
+                nextCueQueueSource(rows, 0, direction, "Circle", emptySet()))
+        }
+    }
+
     @Test fun firstAndLastBoundariesIgnoreArtistFallbacksAndRejectNonEdges() {
         assertTrue(cueSourceEdge(listOf(first, last), last.copy(performer = "Fallback"), 20_000, 1))
         assertTrue(cueSourceEdge(listOf(first, last), first, 20_000, -1))
@@ -91,13 +117,13 @@ class CueQueueContinuationTest {
         val albumCandidates = candidates(albumQueue)
         assertNull(nextCueQueueSource(albumCandidates, albumQueue.index, 1, "CircleEnd", emptySet()))
         assertEquals(original.audio, nextCueQueueSource(albumCandidates, albumQueue.index, 1, "Circle", emptySet())?.audio)
-        assertEquals(original.audio, chooseCueShuffleEntry(albumCandidates, second.audio, null, emptySet())?.audio)
+        assertEquals(original.audio, CueShuffleCandidates(albumCandidates).choose(second.audio, null, emptySet())?.audio)
 
         val songsQueue = cuePlaybackScope(albumQueue.sources, songs, second, replaceQueue = true)
         assertEquals(CuePlaybackScope(songs, 2), songsQueue)
         val songsCandidates = candidates(songsQueue)
         assertEquals(regular.audio, nextCueQueueSource(songsCandidates, 0, 1, "CircleEnd", emptySet())?.audio)
-        assertEquals(regular.audio, chooseCueShuffleEntry(songsCandidates, second.audio, null, setOf(SongVisibility.key(first)))?.audio)
+        assertEquals(regular.audio, CueShuffleCandidates(songsCandidates).choose(second.audio, null, setOf(SongVisibility.key(first)))?.audio)
 
         val singleAlbum = cuePlaybackScope(songs, listOf(original), original, replaceQueue = true)
         assertEquals(CuePlaybackScope(listOf(original), 0), singleAlbum)

@@ -1,21 +1,75 @@
 package spw.cue
 
 import java.nio.file.Path
+import kotlin.random.Random
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
-internal data class OrderedSong(val source: AlbumHookTarget.Track, val cue: CueTrack?, val wholeArtist: String? = null)
+internal data class OrderedSong(
+    val source: AlbumHookTarget.Track, val cue: CueTrack?, val wholeArtist: String? = null,
+    val visibilityKey: String? = cue?.let(SongVisibility::key)
+)
 
 /** Keep the visible song order separately from the native queue of whole audio files. */
 internal object CueSongOrder {
+    // Only the main Songs page supplies this projection. The booklet and album keep their own scope.
+    class Songs(
+        val rows: List<OrderedSong>,
+        split: Set<String> = rows.mapNotNullTo(hashSetOf()) { if (it.cue != null) it.source.id else null }
+    ) {
+        // Prepare indices with the projection so the first skip never has to scan the library for CUE.
+        private val candidates: IntArray
+        init {
+            val seenFiles = hashSetOf<String>()
+            val seenCues = hashSetOf<String>()
+            val indices = IntArray(rows.size)
+            var count = 0
+            for ((index, row) in rows.withIndex()) {
+                val unique = if (row.visibilityKey != null) seenCues.add(row.visibilityKey)
+                    else row.source.id !in split && seenFiles.add(row.source.id)
+                if (unique) indices[count++] = index
+            }
+            candidates = if (count == indices.size) indices else indices.copyOf(count)
+        }
+
+        fun startIndex(source: String?, mode: String?, excluded: Set<String>): Int? = when {
+            source != null -> rows.indexOfFirst { it.source.id == source && it.cue == null }.takeIf { it >= 0 }
+            mode == "Random" -> choose(-1, excluded)
+            else -> 0.takeIf { rows.isNotEmpty() }
+        }
+
+        fun available(index: Int, current: Int, excluded: Set<String>): Boolean {
+            val row = rows[index]
+            return index != current && (row.visibilityKey == null || row.visibilityKey !in excluded)
+        }
+
+        fun choose(current: Int, excluded: Set<String>, random: Random = Random.Default): Int? {
+            val pool = candidates
+            if (excluded.isEmpty()) {
+                val skip = pool.binarySearch(current)
+                val count = pool.size - if (skip >= 0) 1 else 0
+                if (count == 0) return null
+                val rank = random.nextInt(count)
+                return pool[if (skip in 0..rank) rank + 1 else rank]
+            }
+            val count = pool.count { available(it, current, excluded) }
+            if (count == 0) return null
+            var rank = random.nextInt(count)
+            return pool.firstOrNull { available(it, current, excluded) && rank-- == 0 }
+        }
+    }
+
     internal class Cursor(
         val rows: List<OrderedSong>,
         val index: Int,
         val active: () -> Boolean,
-        val play: ((OrderedSong, Boolean, Boolean) -> Unit)?
+        val play: ((OrderedSong, Boolean, Boolean) -> Unit)?,
+        val songs: Songs? = null,
+        val history: List<Int> = emptyList()
     ) {
         val row: OrderedSong get() = rows[index]
+        fun handles(mode: String?) = play != null && (isOrdered(mode) || mode == "Random" && songs != null)
         @Volatile private var reachedSource = false
 
         fun matches(id: String?, audio: Path?): Boolean =
@@ -49,10 +103,23 @@ internal object CueSongOrder {
         replaceQueue: Boolean = true, switchSource: Boolean = true,
         play: (OrderedSong, Boolean, Boolean) -> Unit
     ) {
-        val cursor = Cursor(rows, index, active, play)
+        begin(Cursor(rows, index, active, play), switchSource, replaceQueue)
+    }
+
+    fun startSongs(songs: Songs, index: Int, active: () -> Boolean, play: (OrderedSong, Boolean, Boolean) -> Unit) {
+        begin(Cursor(songs.rows, index, active, play, songs), switchSource = true, replaceQueue = true)
+    }
+
+    fun resumeSongs(songs: Songs, index: Int, active: () -> Boolean, play: (OrderedSong, Boolean, Boolean) -> Unit) {
+        selected.value = Cursor(songs.rows, index, active, play, songs)
+    }
+
+    fun inSongs(): Boolean = selected.value?.let { it.songs != null && it.active() } == true
+
+    private fun begin(cursor: Cursor, switchSource: Boolean, replaceQueue: Boolean) {
         selected.value = cursor
         try {
-            play(cursor.row, switchSource, replaceQueue)
+            checkNotNull(cursor.play)(cursor.row, switchSource, replaceQueue)
         } catch (error: Throwable) {
             selected.compareAndSet(cursor, null)
             throw error
@@ -84,10 +151,10 @@ internal object CueSongOrder {
     }
 
     fun current(mode: String?, id: String?, audio: Path?): Cursor? =
-        matchingCursor(id, audio)?.takeIf { isOrdered(mode) && it.play != null }
+        matchingCursor(id, audio)?.takeIf { it.handles(mode) }
 
     fun ownsNavigation(mode: String?): Boolean =
-        isOrdered(mode) && selected.value?.let { it.play != null && it.active() } == true
+        selected.value?.let { it.handles(mode) && it.active() } == true
 
     fun step(
         mode: String?, id: String?, audio: Path?, direction: Int,
@@ -105,14 +172,28 @@ internal object CueSongOrder {
         excluded: Set<String>, stop: () -> Unit, segmentEnded: Boolean = false, atFileEnd: Boolean = false
     ): Boolean {
         val play = cursor.play ?: return false
-        if (!cursor.active() || selected.value !== cursor || !isOrdered(mode)) return false
-        val next = nextOrderedSong(cursor.rows, cursor.index, direction, mode == "Circle", excluded)
+        if (!cursor.active() || selected.value !== cursor || !cursor.handles(mode)) return false
+        val shuffle = cursor.songs?.takeIf { mode == "Random" }
+        val previous = if (shuffle != null && direction < 0) cursor.history.indexOfLast {
+            shuffle.available(it, cursor.index, excluded)
+        } else -1
+        val next = when {
+            shuffle == null -> nextOrderedSong(cursor.rows, cursor.index, direction, mode == "Circle", excluded)
+            previous >= 0 -> cursor.history[previous]
+            else -> shuffle.choose(cursor.index, excluded)
+                ?: cursor.index.takeUnless { cursor.row.visibilityKey?.let(excluded::contains) == true }
+        }
         if (next == null) {
             if (direction < 0) return false
             stop()
             return true
         }
-        val target = Cursor(cursor.rows, next, cursor.active, play)
+        val history = when {
+            shuffle == null -> emptyList()
+            previous >= 0 -> cursor.history.take(previous)
+            else -> cursor.history.takeLast(127) + cursor.index
+        }
+        val target = Cursor(cursor.rows, next, cursor.active, play, cursor.songs, history)
         if (!selected.compareAndSet(cursor, target)) return false
         val sameSource = target.row.source.id == cursor.row.source.id
         val nextCue = target.row.cue
@@ -138,8 +219,8 @@ internal fun nextOrderedSong(
             if (!loop) return null
             index = if (direction > 0) 0 else rows.lastIndex
         }
-        val track = rows[index].cue
-        if (track == null || SongVisibility.key(track) !in excluded) return index
+        val key = rows[index].visibilityKey
+        if (key == null || key !in excluded) return index
     }
     return null
 }

@@ -15,6 +15,8 @@ internal data class SongRowTheme(
     val accentColor: Long,
     val titleColor: Long,
     val detailColor: Long,
+    val background: Long,
+    val panel: Long,
     val detailStyle: TextStyle
 )
 
@@ -32,6 +34,8 @@ internal fun nativeSongRowTheme(): SongRowTheme {
         accentColor = colors.highlight.value.toLong(),
         titleColor = colors.text.value.toLong(),
         detailColor = colors.subText.value.toLong(),
+        background = colors.background.value.toLong(),
+        panel = colors.subBackground.value.toLong(),
         detailStyle = SaltTheme.textStyles.sub
     )
     SideEffect { lastHostSongRowTheme.value = theme }

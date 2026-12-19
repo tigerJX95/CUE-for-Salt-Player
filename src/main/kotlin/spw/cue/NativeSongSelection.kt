@@ -29,7 +29,7 @@ internal class NativeSongSelection private constructor(
     private val popup: Method,
     private val listOwner: Class<*>
 ) {
-    @Volatile private var mixedMenuRoute: ((Set<*>, String) -> Boolean)? = null
+    @Volatile private var mixedMenuRoute: ((Set<*>) -> Set<String>)? = null
     private val projectedStates = WeakHashMap<Any, Unit>()
 
     val stateType: Class<*> get() = scrollState.returnType
@@ -69,10 +69,11 @@ internal class NativeSongSelection private constructor(
         val anchor = args[11] as? MutableState<*> ?: return null
         val currentAnchor = anchor.value
         if (currentAnchor != null && currentAnchor !is PopupMenuAnchor) return null
+        val selectionState = this.state(selector) ?: return null
         @Suppress("UNCHECKED_CAST")
         return NativeCueMenuRequest(state, anchor as MutableState<PopupMenuAnchor?>,
-            { selection.invoke(selector) as Set<*> },
-            { tracks, key -> mixedMenuRoute?.invoke(tracks, key) == true }
+            { keys(selectionState) },
+            { mixedMenuRoute?.invoke(selection.invoke(selector) as Set<*>).orEmpty() }
         )
     }
 
@@ -114,9 +115,7 @@ internal class NativeSongSelection private constructor(
             throw error
         }
         if (native != null) {
-            mixedMenuRoute = { tracks, key ->
-                tracks.any { it != null && trackId(it) == key } && menuSelection(tracks) != null
-            }
+            mixedMenuRoute = { tracks -> CueSongMenuSelection.routableKeys(tracks, trackId, cueEntry) }
         }
         return AutoCloseable {
             mixedMenuRoute = null

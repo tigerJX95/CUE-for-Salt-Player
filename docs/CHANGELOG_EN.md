@@ -2,6 +2,16 @@
 
 [中文](CHANGELOG.md) | [English](CHANGELOG_EN.md)
 
+## v1.2.0 — 2026-12-12
+
+- **External lyrics for CUE tracks.** Supports WAV, FLAC, and APE with external CUE sheets, plus text and binary CUE data embedded in FLAC. Matches per-track `.lrc` files by audio filename and track number or by track number and title, then synchronizes them in the native lyrics view.
+- **Digital Disc booklet integration.** Browse and play CUE tracks in the booklet, following album order across discs. Leaving the booklet restores the Songs playback scope and preserves the current track and position.
+- **Native context menus and multiple selection.** Shift-click selects a range of songs and CUE tracks across groups without starting playback. Fixed Ctrl+A occasionally missing CUE tracks or failing to respond when full-length tracks were hidden. Mixed selections retain native song actions and add commands to hide or remove CUE tracks.
+- **Removal and reimport.** Removed tracks leave the library views and track manager. Reimporting the original audio brings the tracks back unchecked. Separately hidden tracks remain manageable under Hidden.
+- **Windows lock screen.** Fixed unresponsive track controls and stale titles and artists. Media information updates when switching between tracks in the same audio file.
+- **Songs refresh.** Fixed a brief flash of previously removed CUE tracks when importing a different batch of audio files.
+- **Shuffle and appearance.** Fixed shuffle skipping CUE tracks when starting from a regular song. Album track labels use the host’s SaltUI styling.
+
 ## v1.1.0 — 2026-12-06
 
 - **Rapid cross-disc selection.** Playback continues from the last selected disc and retains the album’s track order. List loop can return to the first track after the last track.

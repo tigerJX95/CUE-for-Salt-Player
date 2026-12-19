@@ -47,6 +47,11 @@ internal class CueBookletLink(
             if (token == null) false
             else synchronized(this) {
                 if (!available()) return@synchronized false
+                // A later Songs click supersedes this booklet, even for the same physical file.
+                if (verb != "enter" && CueSongOrder.inSongs()) {
+                    if (owner == token) owner = null
+                    return@synchronized false
+                }
                 val now = playingItem()
                 val id = args["id"] as? String
                 val frame = (args["frame"] as? Number)?.toLong()
@@ -98,7 +103,8 @@ internal class CueBookletLink(
     override fun close() = synchronized(this) {
         closed = true
         UIManager.getDefaults().remove(KEY, service)
-        if (owner != null) { owner = null; CueSongOrder.clear(); CueAlbumSequence.clear() }
+        if (owner != null && !CueSongOrder.inSongs()) { CueSongOrder.clear(); CueAlbumSequence.clear() }
+        owner = null
     }
 
     companion object {

@@ -20,15 +20,15 @@ class CueShuffleTest {
     @Test fun randomPoolIncludesOtherSegmentsAndOrdinarySongsWithoutRepeatingTheCurrentTrack() {
         val ordinary = entry(null, 1, Path.of("ordinary.flac"))
         val entries = listOf(entry(first), entry(second), ordinary)
-        assertEquals(entry(second), chooseCueShuffleEntry(entries, audio, first, emptySet(), Pick(0)))
-        assertEquals(ordinary, chooseCueShuffleEntry(entries, audio, first, emptySet(), Pick(1)))
+        assertEquals(entry(second), CueShuffleCandidates(entries).choose(audio, first, emptySet(), Pick(0)))
+        assertEquals(ordinary, CueShuffleCandidates(entries).choose(audio, first, emptySet(), Pick(1)))
     }
 
     @Test fun eachIndividualTrackHasOneReachableSlotAndADiscHasNoSpecialPreference() {
         val cue = (1..13).map { number -> first.copy(number = number, startFrame = number * 750L) }.map { entry(it) }
         val ordinary = (1..26).map { entry(null, it, Path.of("ordinary$it.flac")) }
         val chosen = (0 until 39).map {
-            chooseCueShuffleEntry(cue + ordinary, Path.of("outside.wav"), null, emptySet(), Pick(it))!!
+            CueShuffleCandidates(cue + ordinary).choose(Path.of("outside.wav"), null, emptySet(), Pick(it))!!
         }
         assertEquals(39, chosen.map { it.key }.toSet().size)
         assertEquals(13, chosen.count { it.track != null })
@@ -37,13 +37,41 @@ class CueShuffleTest {
 
     @Test fun duplicateRowsAndRemovedTracksCannotIncreaseProbability() {
         val entries = listOf(entry(first), entry(second), entry(second))
-        assertEquals(entry(second), chooseCueShuffleEntry(entries, audio, first, emptySet(), Pick(0)))
-        assertNull(chooseCueShuffleEntry(entries, audio, first, setOf(SongVisibility.key(second))))
-        assertNull(chooseCueShuffleEntry(listOf(entry(first)), audio, first, emptySet()))
+        assertEquals(entry(second), CueShuffleCandidates(entries).choose(audio, first, emptySet(), Pick(0)))
+        assertNull(CueShuffleCandidates(entries).choose(audio, first, setOf(SongVisibility.key(second))))
+        assertNull(CueShuffleCandidates(listOf(entry(first))).choose(audio, first, emptySet()))
     }
 
     @Test fun anArtistFallbackDoesNotAllowAnImmediateRepeat() {
-        assertNull(chooseCueShuffleEntry(listOf(entry(first)), audio, first.copy(performer = "Fallback"), emptySet()))
+        assertNull(CueShuffleCandidates(listOf(entry(first))).choose(audio, first.copy(performer = "Fallback"), emptySet()))
+    }
+
+    @Test fun retainedPoolRechecksRemovalsAndCurrentTrackOnEveryDraw() {
+        val ordinary = entry(null, 1, Path.of("ordinary.flac"))
+        val pool = CueShuffleCandidates(listOf(entry(first), ordinary, entry(second), entry(second, 3)))
+        assertEquals(listOf(entry(first), ordinary, entry(second)), pool.entries)
+        val removed = mutableSetOf(SongVisibility.key(second))
+        assertSame(ordinary, pool.choose(audio, first, removed, Pick(0)))
+        removed.clear()
+        assertEquals(entry(second), pool.choose(audio, first, removed, Pick(1)))
+        assertEquals(entry(first), pool.choose(audio, second, removed, Pick(0)))
+        assertEquals(entry(second), pool.choose(ordinary.audio, null, removed, Pick(1)))
+    }
+
+    @Test fun everyRandomSlotMatchesTheDistinctFilteredOrder() {
+        val rows = listOf(entry(first), entry(null, 1, null), entry(second), entry(null, 3, null),
+            entry(first, 4), entry(null, 5, Path.of("song.flac")))
+        val pool = CueShuffleCandidates(rows)
+        for (current in rows) for (removed in listOf(emptySet(), setOf(rows.first().key), rows.map { it.key }.toSet())) {
+            val expected = rows.distinctBy { it.key }.filter { e ->
+                (e.track == null || e.key !in removed) &&
+                    !(e.audio == current.audio && (e.track == null || e.track.matchesPlaybackTrack(current.track)))
+            }
+            if (expected.isEmpty()) assertNull(pool.choose(current.audio, current.track, removed))
+            expected.forEachIndexed { index, target ->
+                assertSame(target, pool.choose(current.audio, current.track, removed, Pick(index)))
+            }
+        }
     }
 
     @Test fun naturalBoundaryTriggersAtTheCueEndAndOnlyOnce() {

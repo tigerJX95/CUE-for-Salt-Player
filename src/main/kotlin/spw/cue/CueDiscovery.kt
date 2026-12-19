@@ -35,26 +35,32 @@ internal object CueDiscovery {
         private val entries = mutableMapOf<Path, Entry>()
         private var trackCount = 0
 
-        fun load(path: Path): LocatedCue? {
+        fun load(path: Path, flac: EmbeddedFlacCue.Scanner? = null): LocatedCue? {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
             val cached = entries[path]
             if (cached == null && (entries.size >= MAX_CACHED_FILES || trackCount >= MAX_CACHED_TRACKS)) {
-                return read(path)
+                return if (flac != null) flac.find(path) else read(path)
             }
-            val stamp = try {
-                val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-                Stamp(attrs.size(), attrs.lastModifiedTime(), attrs.fileKey())
+            // Audio may be a link. Stamp its target, while preserving NOFOLLOW_LINKS for sidecars.
+            val attrs = try {
+                if (flac != null) Files.readAttributes(path, BasicFileAttributes::class.java)
+                else Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
             } catch (_: IOException) {
                 null
             } catch (_: SecurityException) {
                 null
             }
-            if (cached != null && cached.stamp == stamp) return cached.cue
+            if (attrs?.isRegularFile != true) {
+                remove(path)
+                return null
+            }
+            val stamp = Stamp(attrs.size(), attrs.lastModifiedTime(), attrs.fileKey())
+            if (cached?.stamp == stamp) return cached.cue
             remove(path)
-            val cue = read(path) ?: return null
+            val cue = (if (flac != null) flac.readRegularFile(path) else read(path)) ?: return null
             val tracks = cue.sheet.tracks.size
             // Keep cached entries at capacity so repeated full-library scans can still reuse them.
-            if (stamp != null && tracks <= MAX_CACHED_TRACKS - trackCount) {
+            if (tracks <= MAX_CACHED_TRACKS - trackCount) {
                 entries[path] = Entry(stamp, cue)
                 trackCount += tracks
             }
@@ -82,7 +88,22 @@ internal object CueDiscovery {
 
     fun find(audio: Path): LocatedCue? {
         val folder = audio.parent ?: return null
-        findIn(candidates(folder), audio)?.let { return it }
+        return resolve(audio, folder, candidates(folder))
+    }
+
+    // Collect local lyrics while enumerating CUE candidates. Never collect lyrics from a shared parent.
+    fun findForLyrics(audio: Path, acceptLyric: (Path) -> Boolean): LocatedCue? {
+        val folder = audio.parent ?: return null
+        var hasLyrics = false
+        val local = candidates(folder) { path ->
+            if (acceptLyric(path)) hasLyrics = true
+        }
+        if (!hasLyrics) return null
+        return resolve(audio, folder, local)
+    }
+
+    private fun resolve(audio: Path, folder: Path, local: List<Path>): LocatedCue? {
+        findIn(local, audio)?.let { return it }
         val shared = discAlbumDirectory(folder)
         if (shared != null) findIn(candidatesOrNull(shared).orEmpty(), audio)?.let { return it }
         return EmbeddedFlacCue.find(audio)
@@ -101,6 +122,8 @@ internal object CueDiscovery {
         cached: Map<Path, LocatedCue>, sources: Set<Path>, active: () -> Boolean
     ): Map<Path, LocatedCue> = (cached - sources) + findAll(sources, active = active)
 
+    private data class FolderScan(val sheets: List<LocatedCue>, val unmatchedIssue: CueDiscoveryIssue)
+
     fun findAll(
         audioFiles: Collection<Path>, cache: ParsedCueCache? = null,
         issues: MutableMap<Path, CueDiscoveryIssue>? = null, active: () -> Boolean
@@ -112,14 +135,30 @@ internal object CueDiscovery {
             if (issues != null && issue > (issues[audio] ?: CueDiscoveryIssue.NoCue)) issues[audio] = issue
         }
 
-        fun resolve(candidates: List<Path>?, available: Set<Path>) {
-            val byAudio = mutableMapOf<Path, MutableList<LocatedCue>>()
-            var parsedAny = false
-            for (path in candidates.orEmpty()) {
+        fun scan(folder: Path): FolderScan {
+            val paths = candidatesOrNull(folder)
+                ?: return FolderScan(emptyList(), CueDiscoveryIssue.UnavailableDirectory)
+            val sheets = paths.mapNotNull { path ->
                 checkActive(active)
                 scanned?.add(path)
-                val cue = (if (cache == null) read(path) else cache.load(path)) ?: continue
-                parsedAny = true
+                if (cache == null) read(path) else cache.load(path)
+            }
+            val issue = when {
+                sheets.isNotEmpty() -> CueDiscoveryIssue.NoMatchingTracks
+                paths.isNotEmpty() -> CueDiscoveryIssue.UnreadableCue
+                else -> CueDiscoveryIssue.NoCue
+            }
+            return FolderScan(sheets, issue)
+        }
+
+        fun resolve(scan: FolderScan, available: Set<Path>) {
+            if (scan.sheets.isEmpty()) {
+                remaining.addAll(available)
+                if (issues != null) available.forEach { record(it, scan.unmatchedIssue) }
+                return
+            }
+            val byAudio = mutableMapOf<Path, MutableList<LocatedCue>>()
+            for (cue in scan.sheets) {
                 for (audio in cue.sheet.tracks.map { it.audio }.distinct()) {
                     if (audio in available) byAudio.getOrPut(audio, ::mutableListOf).add(cue)
                 }
@@ -132,38 +171,47 @@ internal object CueDiscovery {
             // A conflict at this level needs manual selection rather than a different source.
             val unmatched = available - byAudio.keys
             remaining.addAll(unmatched)
-            if (issues != null) {
-                val issue = when {
-                    candidates == null -> CueDiscoveryIssue.UnavailableDirectory
-                    parsedAny -> CueDiscoveryIssue.NoMatchingTracks
-                    candidates.isNotEmpty() -> CueDiscoveryIssue.UnreadableCue
-                    else -> CueDiscoveryIssue.NoCue
-                }
-                unmatched.forEach { record(it, issue) }
-            }
+            if (issues != null) unmatched.forEach { record(it, scan.unmatchedIssue) }
         }
 
-        for ((folder, files) in audioFiles.groupBy { it.parent }) {
+        // A folder with bonus audio can also serve its disc subfolders. Reuse only these
+        // intersections, and only for this snapshot, without changing local CUE precedence.
+        val groups = audioFiles.groupBy { it.parent }
+        val parentByDisc = mutableMapOf<Path, Path>()
+        for (folder in groups.keys) {
+            checkActive(active)
+            if (folder != null) discAlbumDirectory(folder)?.let { parentByDisc[folder] = it }
+        }
+        val sharedRoots = parentByDisc.values.toHashSet()
+        val rootScans = mutableMapOf<Path, FolderScan>()
+        for ((folder, files) in groups) {
             checkActive(active)
             if (folder == null) continue
-            val candidates = candidatesOrNull(folder)
-            if (candidates == null) {
-                if (issues != null) files.forEach { record(it, CueDiscoveryIssue.UnavailableDirectory) }
+            val local = scan(folder)
+            if (folder in sharedRoots) rootScans[folder] = local
+            if (local.unmatchedIssue == CueDiscoveryIssue.UnavailableDirectory) {
+                if (issues != null) files.forEach { record(it, local.unmatchedIssue) }
                 continue
             }
-            resolve(candidates, files.toHashSet())
+            resolve(local, files.toHashSet())
         }
 
-        val parentGroups = remaining.groupBy { discAlbumDirectory(checkNotNull(it.parent)) }
+        val parentGroups = remaining.groupBy { parentByDisc[it.parent] }
         remaining.clear()
         for ((folder, files) in parentGroups) {
             checkActive(active)
             if (folder == null) remaining.addAll(files)
-            else resolve(candidatesOrNull(folder), files.toHashSet())
+            else resolve(rootScans[folder] ?: scan(folder), files.toHashSet())
         }
+        val flac = EmbeddedFlacCue.Scanner()
         for (audio in remaining) {
             checkActive(active)
-            EmbeddedFlacCue.find(audio)?.let { put(audio, it) }
+            if (!EmbeddedFlacCue.supports(audio)) continue
+            val cue = if (cache == null) flac.find(audio) else cache.load(audio, flac)
+            if (cue != null) {
+                scanned?.add(audio)
+                put(audio, cue)
+            }
         }
         issues?.keys?.removeAll(keys)
         if (scanned != null) cache.retainScanned(scanned)
@@ -185,12 +233,17 @@ internal object CueDiscovery {
         null
     }
 
-    private fun candidates(folder: Path): List<Path> {
+    private fun candidates(folder: Path, onLyric: ((Path) -> Unit)? = null): List<Path> {
         val candidates = mutableListOf<Path>()
         Files.newDirectoryStream(folder).use { entries ->
             for ((index, path) in entries.withIndex()) {
                 check(index < MAX_DIRECTORY_ENTRIES) { "目录项目超过 4096 个，请手动打开 CUE" }
-                if (path.fileName.toString().endsWith(".cue", ignoreCase = true) &&
+                val name = path.fileName.toString()
+                if (onLyric != null) {
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    if (name.endsWith(".lrc", ignoreCase = true)) onLyric(path)
+                }
+                if (name.endsWith(".cue", ignoreCase = true) &&
                     Files.isRegularFile(path, NOFOLLOW_LINKS)
                 ) {
                     candidates.add(path)

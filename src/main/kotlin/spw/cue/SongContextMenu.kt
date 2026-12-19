@@ -35,7 +35,7 @@ internal fun SongContextMenu(
     content: @Composable (Modifier) -> Unit
 ) {
     val useNative = native?.canOpen(key) == true
-    val input = if (useNative && native != null) {
+    val input = if (useNative) {
         val anchor = rememberPopupMenuAnchor()
         Modifier.popupMenuAnchor(anchor).onPointerEvent(PointerEventType.Press) { event ->
             if (event.buttons.isSecondaryPressed && !event.buttons.isPrimaryPressed) {

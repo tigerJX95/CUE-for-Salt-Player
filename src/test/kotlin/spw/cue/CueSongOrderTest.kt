@@ -108,4 +108,80 @@ class CueSongOrderTest {
         assertTrue(CueSongOrder.advance(whole, "Circle", 1, emptySet(), { fail() }))
         assertNull(CueSongOrder.wholeFileArtist(disc.id))
     }
+
+    @Test fun songsShuffleCrossesBetweenIndependentFlacAndCueAndKeepsItsPositionOnModeChange() {
+        val rows = listOf(OrderedSong(AlbumHookTarget.Track("01.flac", Any()), null), mixed.first())
+        val played = mutableListOf<String>()
+        CueSongOrder.startSongs(CueSongOrder.Songs(rows), 0, { true }) { row, _, _ -> played += row.source.id }
+        assertTrue(CueSongOrder.step("Random", "01.flac", Path.of("/music/01.flac"), 1, emptySet()) { fail() })
+        assertTrue(CueSongOrder.step("Random", disc.id, audio, 1, emptySet()) { fail() })
+        assertTrue(CueSongOrder.step("Circle", "01.flac", null, 1, emptySet()) { fail() })
+        assertTrue(CueSongOrder.step("Circle", disc.id, audio, 1, emptySet()) { fail() })
+        assertEquals(listOf("01.flac", "CD1", "01.flac", "CD1", "01.flac"), played)
+    }
+
+    @Test fun everyIndependentFlacAndCueIsReachableFromEitherSideWithoutDoubleCountingTheImage() {
+        val files = (1..20).map { OrderedSong(AlbumHookTarget.Track("$it.flac", Any()), null) }
+        val segments = (1..10).map { OrderedSong(disc, first.copy(number = it, startFrame = it * 750L)) }
+        val rows = files + OrderedSong(disc, null) + segments
+        val songs = CueSongOrder.Songs(rows)
+        val removed = checkNotNull(rows.last().visibilityKey)
+        for (from in -1..rows.lastIndex) for (excluded in listOf(emptySet(), setOf(removed))) {
+            val expected = rows.indices.filter { i ->
+                i != from && i != files.size && rows[i].visibilityKey?.let(excluded::contains) != true
+            }
+            for ((rank, index) in expected.withIndex()) {
+                val pick = object : kotlin.random.Random() {
+                    override fun nextBits(bitCount: Int) = error("Unexpected random call")
+                    override fun nextInt(until: Int): Int = rank.also { assertEquals(expected.size, until) }
+                }
+                assertEquals(index, songs.choose(from, excluded, pick))
+            }
+        }
+    }
+
+    @Test fun shuffleHistoryAndNaturalEndStayInSongsEvenAfterReturningFromTheBooklet() {
+        val calls = mutableListOf<OrderedSong>()
+        val songs = CueSongOrder.Songs(mixed)
+        CueSongOrder.resumeSongs(songs, 2, { true }) { row, _, _ -> calls += row }
+        val cursor = checkNotNull(CueSongOrder.current("Random", disc.id, audio))
+        assertTrue(CueSongOrder.advance(cursor, "Random", 1, setOf(SongVisibility.key(first)), { fail() }, atFileEnd = true))
+        assertTrue(CueSongOrder.step("Random", plain.id, null, -1, emptySet()) { fail() })
+        assertTrue(CueSongOrder.step("Circle", disc.id, audio, 1, emptySet()) { fail() })
+        assertTrue(CueSongOrder.step("Circle", disc.id, audio, 1, emptySet()) { fail() })
+        assertEquals(listOf(mixed[1], mixed[2], mixed[0], mixed[1]), calls)
+    }
+
+    @Test fun shuffledSegmentEndCanLeaveTheImageAndStaleCallbacksCannotUndoANewClick() {
+        val calls = mutableListOf<OrderedSong>()
+        val songs = CueSongOrder.Songs(mixed)
+        CueSongOrder.startSongs(songs, 0, { true }) { row, _, _ -> calls += row }
+        val cursor = checkNotNull(CueSongOrder.current("Random", disc.id, audio))
+        assertTrue(CueSongOrder.advance(cursor, "Random", 1, setOf(SongVisibility.key(last)), { fail() }, segmentEnded = true))
+        CueSongOrder.startSongs(songs, 2, { true }) { row, _, _ -> calls += row }
+        assertFalse(CueSongOrder.advance(cursor, "Random", 1, emptySet(), { fail() }, atFileEnd = true))
+        assertFalse(CueSongOrder.ownsNavigation("RepeatOne"))
+        assertEquals(listOf(mixed[0], mixed[1], mixed[2]), calls)
+    }
+
+    @Test fun multiDiscSubsetOrDifferentSourceOrderMustNotStandInForSongs() {
+        val second = AlbumHookTarget.Track("CD2", Any())
+        val songs = listOf(disc, plain, second)
+        val existing = songs.map { CuePlaybackSource(it.id, null, it.entity) }
+        assertTrue(sameSongSources(existing, songs))
+        assertFalse(sameSongSources(existing.filterNot { it.id == plain.id }, songs))
+        assertFalse(sameSongSources(existing.reversed(), songs))
+    }
+
+    @Test fun shuffleButtonCanStartWithNoNativeRowsAndKeepsExplicitWholeClicksDistinct() {
+        val songs = CueSongOrder.Songs(listOf(mixed[0], mixed[2]))
+        val excluded = setOf(SongVisibility.key(first))
+        assertEquals(1, songs.startIndex(null, "Random", excluded))
+        assertNull(songs.startIndex(null, "Random", excluded + SongVisibility.key(last)))
+        assertNull(songs.startIndex(disc.id, null, excluded))
+        val visible = CueSongOrder.Songs(mixed + OrderedSong(disc, null))
+        assertEquals(3, visible.startIndex(disc.id, null, emptySet()))
+        assertEquals(1, visible.startIndex(plain.id, null, emptySet()))
+        assertEquals(0, visible.startIndex(null, "Circle", emptySet()))
+    }
 }
