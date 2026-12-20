@@ -71,7 +71,10 @@ internal fun describeAlbumCueRecognition(
                 appendLine()
                 appendLine("可用「恢复本专辑」解除 ${recoveryKeys.size} 轨的隐藏。")
             }
-            if (hasRemoved) appendLine("重新将对应的整轨音频导入曲库，即可重新显示已移除的分轨。")
+            if (hasRemoved) {
+                appendLine("整碟分轨均已移除且音频仍在库时，可返回分轨列表选择「恢复本专辑分轨」。")
+                appendLine("重新将对应的整轨音频导入曲库，即可重新显示已移除的分轨。")
+            }
         }
     }.trimEnd()
     return AlbumCueRecognition(text, recoveryKeys)

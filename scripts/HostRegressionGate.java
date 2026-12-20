@@ -239,10 +239,13 @@ public class HostRegressionGate {
         Method rebuild=queue.getClass().getMethod("snapshot",Object.class,snapshot.getClass());
         Object moved=make.newInstance(mode,List.of(wrap.newInstance(0,a),wrap.newInstance(1,b)),1,List.of(),0,false);
         require(rebuild.invoke(queue,moved,snapshot)==snapshot,"Changing cursor alone must reuse the physical sources");
+        Method exact=queue.getClass().getMethod("holdsExactly",Object.class,List.class);
+        require(Boolean.TRUE.equals(exact.invoke(queue,moved,List.of(a,b))),"Cursor-only changes must keep queue identity");
         for(List<Object> changed:List.of(List.of(wrap.newInstance(0,b),wrap.newInstance(1,a)),
                 List.of(wrap.newInstance(0,a),wrap.newInstance(1,replacement)),List.of(wrap.newInstance(0,a)))) {
             Object next=make.newInstance(mode,changed,0,List.of(),0,false);
             require(!snapshot.equals(rebuild.invoke(queue,next,snapshot)),"Stale queue after reorder, path change or removal");
+            require(Boolean.FALSE.equals(exact.invoke(queue,next,List.of(a,b))),"Prepared queue ignored a different host item");
         }
         System.out.println("PASS queue snapshot reuse checks all media in order and rejects a changed scope");
     }
@@ -353,24 +356,19 @@ public class HostRegressionGate {
         Method popup=(Method)field(selection,"popup");
         Class<?> menu=type("spw.cue.NativeSongMenu");
         Object companion=menu.getField("Companion").get(null);
-        Method items=(Method)companion.getClass().getMethod("resolve",Method.class).invoke(companion,popup);
-        Class<?> composer=type("androidx.compose.runtime.Composer");
+        Method items=(Method)companion.getClass().getMethod("resolveBuilder",Class.class).invoke(companion,popup.getDeclaringClass());
+        verifyHookRegistration(catalog,items);
+        Method dialog=(Method)companion.getClass().getMethod("resolveDialog",Class.class).invoke(companion,popup.getDeclaringClass());
         Object resolver=hookResolver(catalog);
         Method lookup=Arrays.stream(resolver.getClass().getMethods())
             .filter(m->Arrays.equals(m.getParameterTypes(),new Class<?>[]{String.class,String.class,String.class,List.class}))
             .findFirst().orElseThrow();
-        Object site=lookup.invoke(resolver,items.getDeclaringClass().getName(),items.getName(),popup.getDeclaringClass().getName(),
-            Arrays.stream(items.getParameterTypes()).takeWhile(t->t!=composer).map(Class::getName).toList());
+        Object site=lookup.invoke(resolver,dialog.getDeclaringClass().getName(),dialog.getName(),popup.getDeclaringClass().getName(),
+            Arrays.stream(dialog.getParameterTypes()).limit(2).map(Class::getName).toList());
         Method siteMethod=Arrays.stream(site.getClass().getMethods())
             .filter(m->m.getReturnType()==Method.class && m.getParameterCount()==0).findFirst().orElseThrow();
-        Method siteNames=Arrays.stream(site.getClass().getMethods())
-            .filter(m->m.getReturnType()==List.class && m.getParameterCount()==0).findFirst().orElseThrow();
-        List<?> names=(List<?>)siteNames.invoke(site);
-        int itemsIndex=names.indexOf("items");
+        require(siteMethod.invoke(site).equals(dialog),"SPW dialog must be replaceable at its real menu call site");
         Class<?> function1=type("kotlin.jvm.functions.Function1"), function0=type("kotlin.jvm.functions.Function0");
-        require(siteMethod.invoke(site).equals(items) && itemsIndex>=0 && items.getParameterTypes()[itemsIndex]==function1,
-            "Real host must accept the native menu's named items DSL");
-
         Class<?> partition=type("spw.cue.CueSongMenuSelection");
         Object planFactory=partition.getField("Companion").get(null);
         Method partitionSelection=planFactory.getClass().getMethod("from",Set.class,function1,function1);
@@ -397,67 +395,88 @@ public class HostRegressionGate {
         Class<?> scope=type("com.moriafly.salt.ui.popup.PopupMenuScope");
         Class<?> anchorType=type("com.moriafly.salt.ui.popup.PopupMenuAnchor");
         Object anchor=anchorType.getConstructor().newInstance(), unrelated=anchorType.getConstructor().newInstance();
-        Method append=menu.getMethod("appendForAnchor",scope,anchorType);
         var picked=new ArrayList<String>();
         Object unit=type("kotlin.Unit").getField("INSTANCE").get(null);
         Object hide=callback("kotlin.jvm.functions.Function1",a->{require(cueEntries.equals(a[0]),"Hide must receive only CUE keys");picked.add("hide");return unit;});
         Object remove=callback("kotlin.jvm.functions.Function1",a->{require(cueEntries.equals(a[0]),"Remove must receive only CUE keys");picked.add("remove");return unit;});
-        Object nativeMenu=menu.getConstructor(Method.class,Class.class,function1,function1)
-            .newInstance(items,popup.getDeclaringClass(),hide,remove);
+        Object nativeMenu=menu.getConstructor(Method.class,function1,function1).newInstance(popup,hide,remove);
         Method select=menu.getMethod("select",anchorType,partition,boolean.class);
         Object pure=select.invoke(nativeMenu,unrelated,purePlan,true);
-        require(((Set<?>)pure).isEmpty(), "Pure CUE must route through the native popup state with no regular track IDs");
-        Object pureBuilder=callback("kotlin.jvm.functions.Function1",a->{append.invoke(nativeMenu,a[0],unrelated);return unit;});
-        List<?> pureActions=(List<?>)type("com.moriafly.salt.ui.popup.PopupMenuScopeKt")
-            .getMethod("buildMenuEntries",function1).invoke(null,pureBuilder);
-        require(pureActions.size()==2 && pureActions.stream().allMatch(e->e.getClass().getSimpleName().equals("Action")),
-            "A pure CUE popup must expose only the two applicable actions");
-        select.invoke(nativeMenu,unrelated,null,false);
+        require(((Set<?>)pure).isEmpty(), "Pure CUE must not expose regular track IDs");
         Set<?> nativeTracks=(Set<?>)select.invoke(nativeMenu,anchor,plan,true);
         require(new HashSet<>(nativeTracks).equals(Set.of(normal,whole)), "The native menu must receive only regular track objects");
-        require(select.invoke(nativeMenu,anchor,plan,false)==nativeTracks,
-            "Closing the menu must preserve the selection for the native confirmation dialog");
-        Object build=callback("kotlin.jvm.functions.Function1",a->{
-            scope.getMethod("divider").invoke(a[0]);
-            append.invoke(nativeMenu,a[0],unrelated);
-            append.invoke(nativeMenu,a[0],anchor);
-            return unit;
-        });
-        List<?> entries=(List<?>)type("com.moriafly.salt.ui.popup.PopupMenuScopeKt")
-            .getMethod("buildMenuEntries",function1).invoke(null,build);
-        require(entries.size()==4 && entries.get(0).getClass().getSimpleName().equals("Divider"),
-            "Host builder must retain its original entries and append the two CUE operations");
+        require(select.invoke(nativeMenu,anchor,plan,false)==nativeTracks,"The selection must survive menu dismissal");
+        Class<?> state=type("com.moriafly.salt.ui.popup.PopupState");
+        Constructor<?> create=state.getConstructor(boolean.class);
+        Field removal=pure.getClass().getDeclaredField("removal");
+        removal.setAccessible(true);
+        Method getExpanded=state.getMethod("getExpend");
         Method click=type("com.moriafly.salt.ui.popup.MenuEntry$Action").getMethod("getOnClick");
-        function0.getMethod("invoke").invoke(click.invoke(entries.get(2)));
-        function0.getMethod("invoke").invoke(click.invoke(entries.get(3)));
-        Object newer=partition.getConstructor(Set.class,Set.class).newInstance(Set.of(normal,whole),Set.of("new-cue"));
-        Object reopened=select.invoke(nativeMenu,anchor,newer,true);
-        function0.getMethod("invoke").invoke(click.invoke(entries.get(2)));
-        require(picked.equals(List.of("remove","hide")), "Old menu callbacks must not mutate a newer selection");
-        require(reopened!=nativeTracks && !reopened.equals(nativeTracks),
-            "Native dialog must capture a new callback when only the CUE selection changes");
-
-        Method confirm=(Method)companion.getClass().getMethod("resolveRemoval",Class.class)
-            .invoke(companion,popup.getDeclaringClass());
-        verifyHookRegistration(catalog,confirm);
-        nativeTracks=(Set<?>)select.invoke(nativeMenu,anchor,plan,true);
+        Method invoke=function0.getMethod("invoke");
+        Method accept=menu.getMethod("confirmSelection",Set.class,state);
         var hooks=hookRegistrar(Files.createDirectory(folder.resolve("native-removal-plugins")));
         Class<?> frameType=type("com.xuncorp.voxzen.workshop.hooks.WorkshopMethodFrame");
         Constructor<?> frame=frameType.getConstructors()[0];
-        MethodHandle original=MethodHandles.privateLookupIn(confirm.getDeclaringClass(),MethodHandles.lookup()).unreflect(confirm);
+        MethodHandle original=MethodHandles.privateLookupIn(items.getDeclaringClass(),MethodHandles.lookup()).unreflect(items);
         Object siteFrame=frame.getParameterTypes()[1].getConstructor(int.class,Method.class,MethodHandle.class)
-            .newInstance(41,confirm,original);
-        Method complete=Arrays.stream(frameType.getMethods()).filter(m->m.getName().startsWith("complete$")).findFirst().orElseThrow();
-        Method after=menu.getMethod("afterRemoval",type("com.xuncorp.spw.workshop.api.hook.MethodHookParam"));
-        for (Object set:List.of(pure,reopened,new HashSet<>(nativeTracks),nativeTracks,nativeTracks)) {
-            Object call=frame.newInstance(hooks,siteFrame,null,new Object[]{null,set});
-            complete.invoke(call,unit,null);
-            after.invoke(nativeMenu,call);
+            .newInstance(41,items,original);
+        Method build=menu.getMethod("buildItems",type("com.xuncorp.spw.workshop.api.hook.MethodHookParam"));
+        Method entries=type("com.moriafly.salt.ui.popup.PopupMenuScopeKt").getMethod("buildMenuEntries",function1);
+        Object options=popup.getParameterTypes()[2].getConstructor().newInstance();
+        Object another=partition.getConstructor(Set.class,Set.class).newInstance(Set.of(),Set.of("cue-1"));
+        Object singleAnchor=anchorType.getConstructor().newInstance();
+        Object single=select.invoke(nativeMenu,singleAnchor,another,true);
+        for (Object tracks:List.of(single,pure,nativeTracks)) {
+            Object dialogState=create.newInstance(false);
+            removal.set(tracks,dialogState);
+            Object playlist=create.newInstance(false);
+            Object[] args=new Object[items.getParameterCount()];
+            args[0]=tracks;
+            args[8]=options;
+            args[args.length-3]=dialogState;
+            args[args.length-2]=playlist;
+            Object builder=callback(function1.getName(),a->{
+                args[args.length-1]=a[0];
+                Object call=frame.newInstance(hooks,siteFrame,null,args);
+                build.invoke(nativeMenu,call);
+                require(frameType.getMethod("isOriginalSkipped").invoke(call).equals(true),"The real host builder must run only once");
+                return unit;
+            });
+            List<?> actions=(List<?>)entries.invoke(null,builder);
+            int n=actions.size();
+            require(n>=3 && actions.get(n-2).getClass().getSimpleName().equals("Divider"),"Native remove and hide need a divider");
+            if (tracks!=nativeTracks) require(n==3,"Pure CUE must exclude unrelated file and playlist actions");
+            else require(n>3,"Mixed selection must retain original track actions");
+            Object removeClick=click.invoke(actions.get(n-3));
+            require(removeClick.getClass().getClassLoader()==items.getDeclaringClass().getClassLoader() &&
+                removeClick.getClass().getNestHost()==items.getDeclaringClass(),"The actual SPW action must survive filtering");
+            invoke.invoke(removeClick);
+            require(getExpanded.invoke(dialogState).equals(true) && getExpanded.invoke(playlist).equals(false) &&
+                picked.isEmpty(),"Remove must open the library confirmation without changing any file");
+            state.getMethod("dismiss").invoke(dialogState);
+            accept.invoke(nativeMenu,tracks,dialogState);
+            require(picked.isEmpty(),"Cancel must leave the selection untouched");
+            if (tracks==nativeTracks) {
+                invoke.invoke(click.invoke(actions.get(n-1)));
+                Object newer=partition.getConstructor(Set.class,Set.class).newInstance(Set.of(normal,whole),Set.of("new-cue"));
+                Object reopened=select.invoke(nativeMenu,anchor,newer,true);
+                invoke.invoke(click.invoke(actions.get(n-1)));
+                require(reopened!=nativeTracks && picked.equals(List.of("hide")),"Stale callbacks cannot mutate a later selection");
+            }
         }
-        require(picked.equals(List.of("remove","hide","remove")),
-            "Only the confirmed native removal for the actual current mixed selection should remove CUE tracks, once");
-        System.out.println("PASS native PopupActionMenu hook, mixed-track partition and actual SaltUI menu actions");
-        System.out.println("PASS native library removal confirmation passes real tracks to the host and removes matching CUE tracks once");
+        Object stale=removal.get(single);
+        state.getMethod("expend").invoke(stale);
+        select.invoke(nativeMenu,singleAnchor,null,false);
+        accept.invoke(nativeMenu,single,stale);
+        Object valid=removal.get(pure);
+        state.getMethod("expend").invoke(valid);
+        accept.invoke(nativeMenu,pure,valid);
+        accept.invoke(nativeMenu,pure,valid);
+        require(picked.equals(List.of("hide","remove")) && getExpanded.invoke(valid).equals(false),
+            "Only one current confirmation may remove the two segments, without a library call");
+        System.out.println("PASS actual SPW menu builder for unchecked single, CUE-only and mixed selections");
+        System.out.println("PASS host remove action opens the library dialog, with no duplicate CUE removal");
+        System.out.println("PASS cancellation, stale callbacks and repeated CUE confirmation preserve other tracks");
     }
 
     static void verifyCueRowNativeMenuRequest(Object target,Object selection) throws Exception {
@@ -775,13 +794,124 @@ public class HostRegressionGate {
         System.out.println("PASS the real row scope feeds Ctrl+A and batch removal for CUE-only and mixed lists while preserving pointer behavior");
     }
 
+    public static final class ToolbarSink {
+        public static final ToolbarSink INSTANCE=new ToolbarSink();
+        final List<Long> seeks=new ArrayList<>();
+        final List<Object> items=new ArrayList<>();
+        int changes;
+        public void changePlaybackMode(Enum<?> mode) { require(Set.of("Random","Circle").contains(mode.name()),"Toolbar mode"); changes++; }
+        public void setPlaybackQueue(List<?> queue,int index) { throw new AssertionError("Removed image leaked into queue"); }
+        public void single(Object item) { items.add(item); }
+        public void seek(long ms) { seeks.add(ms); }
+        public void noop() {}
+    }
+
+    static void verifyRemovedToolbar(Object hooks,Object page,Object target,Object store,Object groups,
+                                     List<Object> keys, Object secondDisc) throws Exception {
+        Field binding=target.getClass().getDeclaredField("playback");
+        binding.setAccessible(true);
+        Object old=binding.get(target);
+        Constructor<?> create=Arrays.stream(old.getClass().getDeclaredConstructors())
+            .filter(c->c.getParameterCount()==6).findFirst().orElseThrow();
+        create.setAccessible(true);
+        Class<?> sink=ToolbarSink.class;
+        Object playback=create.newInstance(field(old,"converter"),sink.getField("INSTANCE"),
+            sink.getMethod("single",Object.class),sink.getMethod("noop"),sink.getMethod("seek",long.class),sink.getMethod("noop"));
+        List<?> starts=(List<?>)target.getClass().getMethod("orderedStartCallbacks").invoke(target);
+        Method start=starts.stream().map(Method.class::cast).filter(method->method.getParameterCount()==2)
+            .findFirst().orElseThrow();
+        Class<?> mode=start.getParameterTypes()[1];
+        Object random=Arrays.stream(mode.getEnumConstants()).filter(v->((Enum<?>)v).name().equals("Random")).findFirst().orElseThrow();
+        type("com.xuncorp.voxzen.service.PlaybackController").getMethod("changePlaybackMode",mode);
+        Class<?> frameType=type("com.xuncorp.voxzen.workshop.hooks.WorkshopMethodFrame");
+        Constructor<?> frame=frameType.getConstructors()[0];
+        MethodHandle original=MethodHandles.privateLookupIn(start.getDeclaringClass(),MethodHandles.lookup()).unreflect(start);
+        Object site=frame.getParameterTypes()[1].getConstructor(int.class,Method.class,MethodHandle.class).newInstance(43,start,original);
+        Method before=page.getClass().getDeclaredMethod("beforeOrderedStart",type("com.xuncorp.spw.workshop.api.hook.MethodHookParam"));
+        before.setAccessible(true);
+        Object order=singleton("spw.cue.CueSongOrder");
+        var out=ToolbarSink.INSTANCE;
+        Object expected=((Method)field(old,"converter")).invoke(null,secondDisc);
+        try {
+            binding.set(target,playback);
+            store.getClass().getMethod("remove",Set.class).invoke(store,Set.copyOf(keys.subList(0,2)));
+            try (AutoCloseable ticket=(AutoCloseable)store.getClass().getMethod("reserveRemoval",Set.class)
+                    .invoke(store,Set.of(keys.get(2)))) {
+                for(Object input:List.of(groups,field(groups,"renderingGroups"))) {
+                    Object call=frame.newInstance(hooks,site,null,new Object[]{input,random});
+                    before.invoke(page,call);
+                    require(Boolean.TRUE.equals(frameType.getMethod("isOriginalSkipped").invoke(call)),
+                        "Physical shuffle must not override the retained Songs projection");
+                }
+                require(out.changes==2 && out.seeks.equals(List.of(10000L,10000L)) &&
+                    out.items.size()==2,"Only CD2 track 04 should play after removal");
+                for (Method property:expected.getClass().getDeclaredMethods()) {
+                    if (property.getParameterCount()!=0 || property.getReturnType()!=String.class ||
+                        Modifier.isStatic(property.getModifiers()) || property.getName().equals("toString")) continue;
+                    for (Object actual:out.items) require(Objects.equals(property.invoke(actual),property.invoke(expected)),
+                        "Wrong CD2 media property: "+property.getName());
+                }
+                Object circle=Arrays.stream(mode.getEnumConstants()).filter(v->((Enum<?>)v).name().equals("Circle")).findFirst().orElseThrow();
+                Object ordered=frame.newInstance(hooks,site,null,new Object[]{groups,circle});
+                before.invoke(page,ordered);
+                require(Boolean.TRUE.equals(frameType.getMethod("isOriginalSkipped").invoke(ordered)) &&
+                    out.changes==3 && out.items.size()==3 && out.seeks.size()==3 &&
+                    out.seeks.getLast()==0L,
+                    "Retained list loop must skip CD1, preserve partially removed CD2 and omit CD1 from the physical queue");
+                for (Method property:expected.getClass().getDeclaredMethods()) {
+                    if (property.getParameterCount()==0 && property.getReturnType()==String.class &&
+                        !Modifier.isStatic(property.getModifiers()) && !property.getName().equals("toString"))
+                        require(Objects.equals(property.invoke(out.items.getLast()),property.invoke(expected)),
+                            "List loop selected the wrong physical source: "+property.getName());
+                }
+                System.out.println("PASS retained list loop skips removed images and keeps a partially removed sibling");
+                store.getClass().getMethod("remove",Set.class).invoke(store,Set.copyOf(keys));
+                Object none=frame.newInstance(hooks,site,null,new Object[]{groups,circle});
+                before.invoke(page,none);
+                require(Boolean.TRUE.equals(frameType.getMethod("isOriginalSkipped").invoke(none)) &&
+                    out.changes==3 && out.seeks.size()==3 && out.items.size()==3,
+                    "An exhausted list must not fall through to physical list loop");
+                System.out.println("PASS retained list loop suppresses native fallback when both discs are removed");
+            }
+            Method click=starts.stream().map(Method.class::cast).filter(method->method.getParameterCount()==3)
+                .findFirst().orElseThrow();
+            MethodHandle clickMethod=MethodHandles.privateLookupIn(click.getDeclaringClass(),MethodHandles.lookup()).unreflect(click);
+            Object clickSite=frame.getParameterTypes()[1].getConstructor(int.class,Method.class,MethodHandle.class)
+                .newInstance(44,click,clickMethod);
+            for (boolean nativeFlag:List.of(true,false)) {
+                Object blocked=frame.newInstance(hooks,clickSite,null,new Object[]{groups,secondDisc,nativeFlag});
+                before.invoke(page,blocked);
+                require(Boolean.TRUE.equals(frameType.getMethod("isOriginalSkipped").invoke(blocked)) &&
+                    out.seeks.size()==3 && out.items.size()==3,"Exhausted whole row delegated to native playback");
+            }
+            System.out.println("PASS stale whole row clicks cannot restart either native or plugin playback");
+            Object empty=frame.newInstance(hooks,site,null,new Object[]{groups,random});
+            before.invoke(page,empty);
+            require(Boolean.TRUE.equals(frameType.getMethod("isOriginalSkipped").invoke(empty)) &&
+                out.changes==3 && out.seeks.size()==3 && out.items.size()==3,"No raw fallback with zero candidates");
+        } finally {
+            binding.set(target,old);
+            order.getClass().getMethod("clear").invoke(order);
+            store.getClass().getMethod("restoreRemoved",Set.class).invoke(store,Set.copyOf(keys));
+        }
+        System.out.println("PASS actual Songs Random toolbar excludes removed segments, pending writes and exhausted physical sources");
+    }
+
     public static final class SongsSink {
         public static final SongsSink INSTANCE = new SongsSink();
         final List<Integer> starts = new ArrayList<>();
+        Object firstClick;
+        List<?> lastInput;
         final List<Long> positions = new ArrayList<>();
         public void setPlaybackQueue(List<?> items,int index) {
             require(items.size()==2 && items.stream().allMatch(it->it.getClass().getSimpleName().equals("PiscesMediaItem")),
                 "A mixed queue must contain both physical media items");
+            if(starts.isEmpty()) {
+                require(lastInput!=items,"Never give ownership of a cached list to the player");
+                if(firstClick!=null) require(firstClick==items.get(0),"Repeated clicks rebuilt immutable media");
+                firstClick=items.get(0);
+                lastInput=items;
+            }
             starts.add(index);
         }
         public void single(Object item) { throw new AssertionError("Lost the other source"); }
@@ -818,6 +948,8 @@ public class HostRegressionGate {
         Method step=order.getClass().getMethod("step",String.class,String.class,Path.class,int.class,Set.class,f0);
         try {
             binding.set(target,playback);
+            SongsSink.INSTANCE.firstClick=null;
+            SongsSink.INSTANCE.lastInput=null;
             for (Object groups:List.of(projection,field(projection,"renderingGroups"))) {
                 SongsSink.INSTANCE.starts.clear();
                 SongsSink.INSTANCE.positions.clear();
@@ -837,9 +969,12 @@ public class HostRegressionGate {
             }
         } finally {
             binding.set(target,old);
+            SongsSink.INSTANCE.firstClick=null;
+            SongsSink.INSTANCE.lastInput=null;
             order.getClass().getMethod("clear").invoke(order);
         }
         System.out.println("PASS mixed FLAC and CUE through real Songs click frames, shuffle and list loop");
+        System.out.println("PASS repeated Songs clicks reuse immutable media and give the player independent lists");
     }
 
     static void verifyBookletReturn(Object page,Object songs,List<?> rows,Object cue) throws Exception {
@@ -1151,7 +1286,298 @@ public class HostRegressionGate {
         return rows;
     }
 
-    static void verifyAlreadyLoadedSongs(Path folder,Object target,Object page,Object sort,Object store) throws Exception {
+    public static final class ReimportSink {
+        public static final ReimportSink INSTANCE=new ReimportSink();
+        int count, submitted, seeks;
+        public void setPlaybackQueue(List<?> items,int index) { count=items.size(); submitted++; }
+        public void single(Object item) { throw new AssertionError("Reimport lost both ordinary songs"); }
+        public void seek(long ms) { seeks++; }
+        public void changePlaybackMode(Enum<?> mode) { require(mode.name().equals("Random"),"Expected random"); }
+        public void noop() {}
+    }
+
+    static void verifyRefreshChecks(Object target,Object page,Object first,Object input,Method getRevision,Method setRevision) throws Exception {
+        Object selection=target.getClass().getMethod("getSelection").invoke(target);
+        Class<?> stateType=((Method)field(selection,"scrollState")).getReturnType();
+        Class<?> lazy=type("androidx.compose.foundation.lazy.LazyListState");
+        Object state=stateType.getConstructor(lazy).newInstance(lazy.getConstructor(int.class,int.class).newInstance(0,0));
+        Method setter=(Method)field(selection,"groupSetter");
+        Object selector=setter.getDeclaringClass().getConstructor(stateType).newInstance(state);
+        Method update=page.getClass().getDeclaredMethod("updateSelection",selection.getClass(),Object.class,first.getClass(),Object.class);
+        update.setAccessible(true);
+        Method read=(Method)field(selection,"selectedKeys"), write=(Method)field(selection,"setSelectedKeys");
+        Method toggle=selection.getClass().getMethod("toggle",Object.class,String.class);
+        Object raw=target.getClass().getMethod("groupEntities",Object.class).invoke(target,field(input,"original"));
+        var cue=new ArrayList<>((Set<?>)field(first,"cueKeys"));
+        Object revision=field(page,"refreshRevision");
+        Object previous=getRevision.invoke(revision);
+        try {
+            setter.invoke(selector,field(first,"selectableGroups"));
+            write.invoke(state,Set.of("a",cue.get(0),cue.get(1)));
+            setRevision.invoke(revision,42L);
+            for(Object arg:List.of(raw,new ArrayList<>((List<?>)raw),field(first,"renderingGroups"),
+                    field(first,"selectableGroups"),new ArrayList<>((List<?>)field(first,"selectableGroups")),first)){
+                Object projection=update.invoke(page,selection,selector,first,arg);
+                require(projection==first && read.invoke(state).equals(Set.of("a",cue.get(0),cue.get(1))),
+                    "Transient host list removed checked segments in a mixed selection");
+                setter.invoke(selector,field(projection,"selectableGroups"));
+            }
+            for(int i=0;i<20;i++) {
+                update.invoke(page,selection,selector,first,List.of());
+                update.invoke(page,selection,selector,first,new ArrayList<>((List<?>)raw));
+                require(read.invoke(state).equals(Set.of("a",cue.get(0),cue.get(1))),
+                    "A temporary empty list cleared checked CUE tracks");
+            }
+            toggle.invoke(selection,state,cue.get(1));
+            toggle.invoke(selection,state,cue.get(2));
+            update.invoke(page,selection,selector,first,raw);
+            require(read.invoke(state).equals(Set.of("a",cue.get(0),cue.get(2))) &&
+                ((Set<?>)((Method)field(selection,"selectedTracks")).invoke(selector)).size()==3,
+                "New checks and manual unchecks must survive pending refresh and resolve in the menu");
+            write.invoke(state,Set.of());
+            update.invoke(page,selection,selector,first,first);
+            require(((Set<?>)read.invoke(state)).isEmpty(),"Clear selection must remain cleared");
+            write.invoke(state,Set.of(cue.get(0),cue.get(2)));
+            update.invoke(page,selection,selector,first,raw);
+            require(read.invoke(state).equals(Set.of(cue.get(0),cue.get(2))),"Refresh cleared a CUE-only selection");
+            write.invoke(state,Set.of("b",cue.get(0),cue.get(2)));
+            selection.getClass().getMethod("reconcileCueKeys",Object.class,Map.class,Map.class)
+                .invoke(selection,selector,field(first,"selectionEntries"),Map.of(cue.get(0),"replacement"));
+            require(read.invoke(state).equals(Set.of("b")),"Removed or replaced segments must lose their old checks");
+        } finally { setRevision.invoke(revision,previous); }
+        System.out.println("PASS native checks survive 20 empty snapshots and detached group copies");
+        System.out.println("PASS native multi-selection across raw, rendering, selectable and projected lists, toggle, menu and clear");
+    }
+
+    static Object reducedQueue(Object original,Object a,Object b) throws Exception {
+        Object queue=type("spw.cue.HostCueQueue").getConstructor().newInstance();
+        Class<?> state=(Class<?>)field(queue,"stateType");
+        Constructor<?> make=Arrays.stream(state.getConstructors()).filter(c->c.getParameterCount()==6).findFirst().orElseThrow();
+        Object mode=Arrays.stream(make.getParameterTypes()[0].getEnumConstants()).filter(m->((Enum<?>)m).name().equals("Random"))
+            .findFirst().orElseThrow();
+        Constructor<?> wrap=((Class<?>)field(queue,"entryType")).getConstructor(int.class,Object.class);
+        Method convert=(Method)field(original,"converter");
+        Object one=wrap.newInstance(0,convert.invoke(null,a)), two=wrap.newInstance(1,convert.invoke(null,b));
+        Object raw=make.newInstance(mode,List.of(one,two),0,List.of(two,one),1,false);
+        return queue.getClass().getMethod("snapshot",Object.class).invoke(queue,raw);
+    }
+
+    static void verifyTwelveSongReimport(Path root,Object target,Constructor<?> pageCtor,Object sort,boolean dropSource,boolean continuous,boolean immediate,boolean albumRecovery)
+            throws Exception {
+        verifyTwelveSongReimport(root,target,pageCtor,sort,dropSource,continuous,immediate,albumRecovery,false);
+    }
+
+    static void verifyTwelveSongReimport(Path root,Object target,Constructor<?> pageCtor,Object sort,boolean dropSource,
+                                         boolean continuous,boolean immediate,boolean albumRecovery,boolean automatic)
+            throws Exception {
+        Path dir=Files.createDirectory(root.resolve((automatic ? "legacy-auto-" : albumRecovery ? "album-recovery-" : dropSource ? "removed-image-" : "retained-image-")+continuous+"-"+immediate));
+        Object image=track(Files.createFile(dir.resolve("disc.wav")),"disc");
+        var sheet=new StringBuilder("FILE \"disc.wav\" WAVE\n");
+        for(int n=0;n<10;n++) sheet.append(String.format(Locale.ROOT,
+            "  TRACK %02d AUDIO\n    TITLE Part%02d\n    INDEX 01 00:%02d:00\n",n+1,n+1,n*2));
+        Files.writeString(dir.resolve("disc.cue"),sheet);
+        Path aPath=Files.createFile(dir.resolve(immediate?"[live] A song.flac":"a.flac"));
+        Object a=track(aPath,"a","Artist","Artist",immediate);
+        Object b=track(Files.createFile(dir.resolve("b.flac")),"b");
+        List<?> all=List.of(a,image,b);
+        Class<?> storeClass=type("spw.cue.SongVisibility");
+        Class<?> channel=type("com.xuncorp.spw.workshop.api.Channel");
+        Object store=automatic ? storeClass.getConstructor(Path.class,channel)
+            .newInstance(dir.resolve("hidden.txt"),channel.getField("Steam").get(null))
+            : storeClass.getConstructor(Path.class).newInstance(dir.resolve("hidden.txt"));
+        Object page=pageCtor.newInstance(target,function("kotlin.jvm.functions.Function0",true),
+            function("kotlin.jvm.functions.Function0",true),type("spw.cue.SongPageDiagnostics").getConstructor().newInstance(),
+            store,function("kotlin.jvm.functions.Function2",null));
+        for (String name:List.of("diagnosing","callbacksVerified")) {
+            Field f=page.getClass().getDeclaredField(name); f.setAccessible(true); f.setBoolean(page,true);
+        }
+        Class<?> sf=type("kotlinx.coroutines.flow.MutableStateFlow");
+        var get=sf.getMethod("getValue"); var set=sf.getMethod("setValue",Object.class);
+        Object mount=field(page,"mount");
+        var activation=get.invoke(mount).getClass().getDeclaredConstructor(boolean.class,long.class);
+        activation.setAccessible(true); set.invoke(mount,activation.newInstance(true,1L));
+        Object flow=type("kotlinx.coroutines.flow.StateFlowKt").getMethod("MutableStateFlow",Object.class).invoke(null,new Object());
+        set.invoke(field(page,"pageState"),flow);
+        Object hooks=hookRegistrar(Files.createDirectory(dir.resolve("hooks")));
+        Object latest=field(page,"latestInput");
+        Method filter=target.getClass().getMethod("filterTracks",List.class,Object.class,boolean.class,String.class);
+        Method groups=target.getClass().getMethod("groupEntities",Object.class);
+        Method count=target.getClass().getMethod("count",Object.class);
+        Method before=page.getClass().getDeclaredMethod("beforeOrderedStart",type("com.xuncorp.spw.workshop.api.hook.MethodHookParam"));
+        before.setAccessible(true);
+        Object order=singleton("spw.cue.CueSongOrder");
+        Method current=order.getClass().getMethod("current",String.class,String.class,Path.class);
+        Field binding=target.getClass().getDeclaredField("playback"); binding.setAccessible(true);
+        Object original=binding.get(target);
+        Constructor<?> create=Arrays.stream(original.getClass().getDeclaredConstructors()).filter(c->c.getParameterCount()==6).findFirst().orElseThrow();
+        create.setAccessible(true);
+        var sink=ReimportSink.class;
+        Object playback=create.newInstance(field(original,"converter"),sink.getField("INSTANCE"),
+            sink.getMethod("single",Object.class),sink.getMethod("noop"),sink.getMethod("seek",long.class),sink.getMethod("noop"));
+        Field lazy=playback.getClass().getDeclaredField("queue$delegate"); lazy.setAccessible(true);
+        lazy.set(playback,java.lang.reflect.Proxy.newProxyInstance(loader,new Class<?>[]{lazy.getType()},(p,m,args)->null));
+        var out=ReimportSink.INSTANCE;
+        class Songs {
+            Object publish(List<?> items,Set<?> excluded,long revision,int expected) throws Exception {
+                Object raw=filter.invoke(target,items,sort,false,"");
+                Object result=afterNativeSongsFilter(hooks,target,page,items,sort,"",raw);
+                set.invoke(flow,result);
+                Object input=get.invoke(latest);
+                var apply=page.getClass().getDeclaredMethod("mountCurrent",sf,Object.class,input.getClass(),boolean.class,Set.class,long.class);
+                apply.setAccessible(true); apply.invoke(page,flow,get.invoke(flow),input,true,excluded,revision);
+                Object state=get.invoke(flow);
+                require(count.invoke(target,state).equals(expected),"Expected "+expected+" visible tracks, got "+count.invoke(target,state));
+                return groups.invoke(target,state);
+            }
+            boolean start(Object list,Object clicked) throws Exception {
+                var starts=(List<?>)target.getClass().getMethod("orderedStartCallbacks").invoke(target);
+                Method method=starts.stream().map(Method.class::cast).filter(m->m.getParameterCount()==(clicked==null?2:3)).findFirst().orElseThrow();
+                var frameType=type("com.xuncorp.voxzen.workshop.hooks.WorkshopMethodFrame");
+                var frame=frameType.getConstructors()[0];
+                var handle=MethodHandles.privateLookupIn(method.getDeclaringClass(),MethodHandles.lookup()).unreflect(method);
+                Object site=frame.getParameterTypes()[1].getConstructor(int.class,Method.class,MethodHandle.class).newInstance(71,method,handle);
+                Object[] args=clicked==null ? new Object[]{list,Arrays.stream(method.getParameterTypes()[1].getEnumConstants())
+                    .filter(v->((Enum<?>)v).name().equals("Random")).findFirst().orElseThrow()} : new Object[]{list,clicked,false};
+                Object call=frame.newInstance(hooks,site,null,args);
+                before.invoke(page,call);
+                return (boolean)frameType.getMethod("isOriginalSkipped").invoke(call);
+            }
+        }
+        try {
+            binding.set(target,playback);
+            Songs songs=new Songs();
+            Object first=songs.publish(all,Set.of(),0L,12);
+            if(!continuous && !dropSource) verifyRefreshChecks(target,page,first,get.invoke(latest),get,set);
+            Set<Object> keys=new HashSet<>();
+            for(Object row:(List<?>)field(first,"playbackRows")) if(field(row,"cue")!=null) keys.add(field(row,"visibilityKey"));
+            require(keys.size()==10,"Need exactly ten CUE tracks");
+            Class<?> f0=type("kotlin.jvm.functions.Function0");
+            Object stop=callback(f0.getName(),args->{throw new AssertionError("Unexpected stop");});
+            Method step=order.getClass().getMethod("step",String.class,String.class,Path.class,int.class,Set.class,f0);
+            if (continuous) require(songs.start(first,b) && out.count==3,"Expected three sources before removal");
+            if (automatic) {
+                Files.write(dir.resolve("removed-cue-tracks.txt"),keys.stream().map(Object::toString).toList());
+                storeClass.getMethod("refresh").invoke(store);
+                require((boolean)storeClass.getMethod("canRecoverLegacy",Set.class).invoke(store,keys),
+                    "Legacy removals must be eligible for album recovery");
+            } else store.getClass().getMethod("remove",Set.class).invoke(store,keys);
+            Object two=songs.publish(dropSource?List.of(a,b):all,keys,0L,2);
+            boolean handled=immediate || (continuous ? (boolean)step.invoke(order,"Random","b",null,1,keys,stop) : songs.start(two,a));
+            if(continuous && !immediate) require(handled && out.count==2,"Shuffle should have only the two remaining physical sources");
+            // Reproduce three forward switches between the two ordinary songs before import.
+            if(continuous && !immediate) {
+                for (String id : List.of("a","b")) {
+                    require((boolean)step.invoke(order,"Random",id,null,1,keys,stop) && out.count==2,
+                        "A removed image returned during the native pair phase");
+                }
+                Object reduced=current.invoke(order,"Random","a",null);
+                require(((List<?>)field(reduced,"history")).size()==3,"Need three real forward entries under the reduced scope");
+            }
+            int seeks=out.seeks,submitted=out.submitted;
+            if (albumRecovery) {
+                // An album left in the library has no new import callback. Exercise the manager
+                // write and refresh exactly as the window would after its second inspection.
+                var rows=new java.util.LinkedHashMap<String,String>();
+                Method rowKey=type("spw.cue.NativeSongCueKt").getMethod("cueRowKey",String.class,int.class);
+                for(Object row:(List<?>)field(first,"playbackRows")) {
+                    Object cue=field(row,"cue");
+                    if (cue!=null) rows.put((String)field(row,"visibilityKey"),
+                        (String)rowKey.invoke(null,"disc",cue.getClass().getMethod("getNumber").invoke(cue)));
+                }
+                Class<?> planType=type("spw.cue.AlbumRecovery");
+                var ids=List.of("disc");
+                Object plan=planType.getConstructor(List.class,Map.class,Map.class).newInstance(
+                    ids,rows,Map.of(dir.resolve("disc.wav"),dir.resolve("disc.cue")));
+                if (automatic) page.getClass().getMethod("recoverAlbum",planType,boolean.class).invoke(page,plan,true);
+                else page.getClass().getMethod("recoverAlbum",planType).invoke(page,plan);
+                page.getClass().getMethod("refreshAlbum",List.class).invoke(page,ids);
+            } else importThroughHostFrame(dir,page,image);
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+            Object revision=field(page,"refreshRevision");
+            while(get.invoke(revision).equals(0L) && System.nanoTime()<deadline) Thread.sleep(5);
+            require(get.invoke(revision).equals(1L),"Missing explicit reimport");
+            require(((Set<?>)store.getClass().getMethod("playbackExclusions").invoke(store)).isEmpty(),"Reimport left exclusions");
+            Object restored=songs.publish(all,Set.of(),1L,12);
+            require(out.seeks==seeks && out.submitted==submitted,"Reimport must not seek or interrupt playback");
+            if (!dropSource && !continuous) {
+                Object selection=target.getClass().getMethod("getSelection").invoke(target);
+                Method refresh=page.getClass().getDeclaredMethod("selectionProjection",Object.class,restored.getClass());
+                refresh.setAccessible(true);
+                require(selection!=null && refresh.invoke(page,two,restored)==restored,
+                    "A delayed pre-import side effect cleared fresh checks");
+                System.out.println("PASS old two-song selector callback cannot replace the live restored selection");
+            }
+            if (immediate) {
+                // SPW takes ownership after deleting the image. No click while the list shows two
+                // rows. A late source notification invalidates the cursor after publication.
+                require(current.invoke(order,"Random","b",dir.resolve("b.flac"))!=null,"Expected initial ordinary source");
+                order.getClass().getMethod("sourceChanged",String.class,Path.class).invoke(order,"a",aPath);
+                require(current.invoke(order,"Random","a",aPath)==null,"Precondition: no Songs cursor left");
+                Object snapshot=reducedQueue(original,a,b);
+                Method repair=order.getClass().getMethod("beforeNavigation",String.class,String.class,Path.class,String.class,f0);
+                repair.invoke(order,"Random","a",aPath,dropSource?"自然结束":"下一首",callback(f0.getName(),args->snapshot));
+                require(current.invoke(order,"Random","a",aPath)!=null,"SPW file address with spaces and brackets did not reconnect");
+                for(String id:List.of("b","a")){
+                    Path audio=id.equals("a") ? aPath : dir.resolve("b.flac");
+                    order.getClass().getMethod("sourceChanged",String.class,Path.class).invoke(order,id,audio);
+                    repair.invoke(order,"Random",id,audio,"队列更新",callback(f0.getName(),args->snapshot));
+                    require(current.invoke(order,"Random",id,audio)!=null,"Missing cursor after repeated late native updates");
+                }
+                require(out.seeks==seeks && out.submitted==submitted,"Rebinding should not restart playback");
+                System.out.println("PASS late native queue changes with literal brackets and spaces, no extra seek");
+            }
+            Object cursor=current.invoke(order,"Random","a",null);
+            require(cursor!=null && ((List<?>)field(cursor,"rows")).size()==12,
+                "12 visible after 12->2->12, but shuffle retained only the native pair or an old list (handled="+handled+")");
+            Object candidates=field(field(cursor,"songs"),"candidates");
+            int[] indices=(int[])candidates.getClass().getMethod("playable",Set.class).invoke(candidates,Set.of());
+            require(Arrays.stream(indices).distinct().count()==12,"All 12 logical rows must be reachable");
+            if (continuous && !immediate && !dropSource) {
+                int carried=((List<?>)field(cursor,"history")).size();
+                require(carried==0,"Restoring ten CUE tracks carried "+carried+" entries from the ordinary pair");
+                for(int n=0;n<24;n++) {
+                    Object song=((List<?>)field(cursor,"rows")).get((int)field(cursor,"index"));
+                    String id=(String)field(field(song,"source"),"id");
+                    require((boolean)step.invoke(order,"Random",id,null,-1,Set.of(),stop),"Previous escaped to the old host list");
+                    Object selected=field(order,"selected");
+                    cursor=get.invoke(selected);
+                    require(cursor!=null && ((List<?>)field(cursor,"history")).isEmpty(),
+                        "Reverse fallback pushed the departure song back into history");
+                    require(((List<?>)field(cursor,"rows")).size()==12 && out.count==3,
+                        "Previous lost the restored CUE candidates or physical disc");
+                }
+                System.out.println("PASS three reduced-scope skips -> "+(automatic ? "automatic legacy recovery" : albumRecovery ? "album recovery" : "reimport")
+                    +" -> 24 Previous actions with no recycled history");
+                seeks=out.seeks;
+            }
+            boolean moved;
+            if (continuous && dropSource) {
+                Method advance=order.getClass().getMethod("advance",cursor.getClass(),String.class,int.class,Set.class,f0,boolean.class,boolean.class);
+                moved=(boolean)advance.invoke(order,cursor,"Random",1,Set.of(),stop,false,true);
+                int afterEnd=out.seeks, afterSubmit=out.submitted;
+                require(!(boolean)advance.invoke(order,cursor,"Random",1,Set.of(),stop,false,true)
+                    && out.seeks==afterEnd && out.submitted==afterSubmit,
+                    "A stale file-end cursor submitted a second transition");
+                Object trace=singleton("spw.cue.CueSessionTrace");
+                String report=(String)trace.getClass().getMethod("report").invoke(trace);
+                require(report.lines().reduce((earlyLine,lateLine)->lateLine).orElse("").contains("自然结束 · 随机抽取 候选=12")
+                    && report.contains("来源=普通文件结束"), "Missing restored file-end draw in session report");
+                System.out.println("PASS reimport -> ordinary file end restores 12 candidates and rejects stale cursor, immediate="+immediate);
+            } else {
+                Object now=((List<?>)field(cursor,"rows")).get((int)field(cursor,"index"));
+                moved=(boolean)step.invoke(order,"Random",field(field(now,"source"),"id"),null,1,Set.of(),stop);
+            }
+            require(moved && out.count==3 && out.seeks==seeks+1,"First skip or natural end must submit three physical sources");
+            require(songs.start(two,null) && out.count==3,"A queued two-song toolbar callback lost the restored disc");
+            require(songs.start(restored,b) && out.count==3,"Ordinary click after reimport lost CUE");
+            System.out.println("PASS 12->2->12 restores shuffle, keeps position and repairs the physical queue, dropSource="+dropSource+", continuous="+continuous+", immediate="+immediate+", albumRecovery="+albumRecovery+", automatic="+automatic);
+        } finally {
+            binding.set(target,original);
+            order.getClass().getMethod("clear").invoke(order);
+        }
+    }
+
+    static void verifyAlreadyLoadedSongs(Path folder,Object target,Object page,Object sort,Object store,boolean[] hideWhole) throws Exception {
         Path album=Files.createDirectory(folder.resolve("shared-cue-album"));
         Path cd1=Files.createDirectory(album.resolve("CD1"));
         Path cd2=Files.createDirectory(album.resolve("CD2"));
@@ -1219,14 +1645,21 @@ public class HostRegressionGate {
             target,page,groups,6);
         System.out.println("PASS already-loaded Songs expands two discs from one parent CUE without waiting for a filter callback");
 
-        List<?> keys=new ArrayList<>(((Map<?,?>)field(groups,"selectionEntries")).values());
+        var byTrack=new TreeMap<Integer,Object>();
+        for (Object row:(List<?>)field(groups,"playbackRows")) {
+            Object segment=field(row,"cue");
+            if (segment!=null) byTrack.put((Integer)field(segment,"number"),field(row,"visibilityKey"));
+        }
+        List<Object> keys=new ArrayList<>(byTrack.values());
+        verifyRemovedToolbar(hookRegistrar(Files.createDirectory(folder.resolve("removed-toolbar-plugins"))),
+            page,target,store,groups,keys,secondDisc);
         Set<?> removed=Set.copyOf(keys.subList(0,2)), hidden=Set.copyOf(keys.subList(2,4));
         store.getClass().getMethod("remove",Set.class).invoke(store,removed);
         store.getClass().getMethod("hide",Set.class).invoke(store,hidden);
         mountCurrent.invoke(page,flow,projected,input,false,new HashSet<>(keys),0L);
         Object filtered=get.invoke(flow);
-        require(targetType.getMethod("count",Object.class).invoke(target,filtered).equals(2),
-            "Hidden and removed tracks must leave both WAV rows visible");
+        require(targetType.getMethod("count",Object.class).invoke(target,filtered).equals(1),
+            "Only the hidden disc may retain its WAV row after all of CD1 is removed");
         Object diagnostics=field(page,"diagnostics");
         String report=(String)diagnostics.getClass().getMethod("report").invoke(diagnostics);
         require(report.contains("已隐藏 2 条、已从曲库移除 2 条") && report.contains("可在「管理分轨」解除隐藏") && report.contains("重新导入对应整轨音频"),
@@ -1265,9 +1698,24 @@ public class HostRegressionGate {
         store.getClass().getMethod("hide",Set.class).invoke(store,Set.of(allKeys.get(1)));
         refresh.invoke(page,List.of(firstId));
         mountCurrent.invoke(page,flow,get.invoke(flow),input,false,allExcluded,3L);
+        hideWhole[0]=true;
+        mountCurrent.invoke(page,flow,get.invoke(flow),input,true,allExcluded,3L);
+        require(count.invoke(target,get.invoke(flow)).equals(0),
+            "Enabling Hide originals must not resurrect either exhausted source");
+        hideWhole[0]=false;
+        mountCurrent.invoke(page,flow,get.invoke(flow),input,false,allExcluded,3L);
         Object beforeImport=get.invoke(flow);
+        Method exhausted=pageType.getDeclaredMethod("exhaustedSources");
+        exhausted.setAccessible(true);
+        Map<?,?> oldImages=(Map<?,?>)exhausted.invoke(page);
+        require(oldImages.keySet().equals(Set.of(cd1.resolve("album.wav"),cd2.resolve("album.wav"))),
+            "Legacy cleanup must include both fully removed images");
+        Files.writeString(cue,sheet+"TRACK 05 AUDIO\n  INDEX 01 00:20:00\n");
+        require(((Map<?,?>)exhausted.invoke(page)).keySet().equals(Set.of(cd1.resolve("album.wav"))),
+            "New unremoved track in a changed CUE prevents stale cleanup of CD2");
+        Files.writeString(cue,sheet);
         Method getKeys=type("kotlinx.coroutines.flow.StateFlow").getMethod("getValue");
-        require(count.invoke(target,beforeImport).equals(2) && getKeys.invoke(visibilityKeys).equals(allExcluded),
+        require(count.invoke(target,beforeImport).equals(0) && getKeys.invoke(visibilityKeys).equals(allExcluded),
             "An ordinary refresh must preserve every exclusion");
 
         Object selection=targetType.getMethod("getSelection").invoke(target);
@@ -1307,10 +1755,24 @@ public class HostRegressionGate {
         require(records.getClass().getMethod("getRemovedFromLibrary").invoke(records).equals(Set.copyOf(allKeys.subList(2,4))),
             "Only removal records belonging to the reimported disc must be cleared");
         mountCurrent.invoke(page,flow,beforeImport,input,false,stillExcluded,4L);
-        require(count.invoke(target,get.invoke(flow)).equals(3),
-            "The existing song state must expand the recovered CUE track without waiting for another native filter");
+        require(count.invoke(target,get.invoke(flow)).equals(2),
+            "Only CD1 and its visible track may return, without exposing CD2");
         require(keysInState.invoke(selection,selectionState).equals(Set.of(unaffected)),
             "Reimport must discard old selection for recovered segments and retain other selections");
+        require(((Map<?,?>)exhausted.invoke(page)).keySet().equals(Set.of(cd2.resolve("album.wav"))),
+            "Reimport immediately invalidates legacy cleanup of CD1");
+        System.out.println("PASS legacy cleanup checks each file again after a CUE edit and explicit reimport");
+        hideWhole[0]=true;
+        mountCurrent.invoke(page,flow,get.invoke(flow),input,true,stillExcluded,4L);
+        Object restoredGroups=targetType.getMethod("groupEntities",Object.class).invoke(target,get.invoke(flow));
+        List<?> restoredRows=(List<?>)field(restoredGroups,"playbackRows");
+        require(restoredRows.size()==1 && field(restoredRows.getFirst(),"cue")!=null &&
+            field(restoredRows.getFirst(),"visibilityKey").equals(allKeys.getFirst()),
+            "With Hide originals enabled only the reimported CD1 segment should return");
+        hideWhole[0]=false;
+        mountCurrent.invoke(page,flow,get.invoke(flow),input,false,stillExcluded,4L);
+        require(count.invoke(target,get.invoke(flow)).equals(2),"Restoring original rows still must not expose CD2");
+        System.out.println("PASS toggling Hide originals around reimport never restores an exhausted sibling");
         ready.setBoolean(page,wasReady);
         System.out.println("PASS explicit reimport restores only CUE tracks from the accepted source and preserves hidden tracks");
         System.out.println("PASS reimported CUE tracks start unchecked while unrelated selections remain");
@@ -1659,6 +2121,10 @@ public class HostRegressionGate {
     }
 
     static Object track(Path path, String id, String artist, String albumArtist) throws Exception {
+        return track(path,id,artist,albumArtist,false);
+    }
+
+    static Object track(Path path, String id, String artist, String albumArtist, boolean fileAddress) throws Exception {
         Constructor<?> ctor = Arrays.stream(type("com.xuncorp.voxzen.data.entity.Track").getConstructors())
             .filter(c -> c.getParameterCount() == 23).findFirst().orElseThrow();
         Class<?>[] types = ctor.getParameterTypes();
@@ -1668,7 +2134,7 @@ public class HostRegressionGate {
                 types[i] == float.class ? 0f : types[i] == boolean.class ? false : null;
         }
         values[0]=id;values[1]=id.equals("normal")?"Ordinary song":"Whole album";values[2]=artist;values[3]="Album";values[4]=albumArtist;
-        values[11]=path.toString();values[12]=true;values[17]=30_000L;
+        values[11]=fileAddress ? "file://"+path.toString() : path.toString();values[12]=true;values[17]=30_000L;
         values[21]=type("com.xuncorp.voxzen.data.entity.ReplayGain").getConstructor().newInstance();
         return ctor.newInstance(values);
     }
@@ -1837,7 +2303,30 @@ public class HostRegressionGate {
                 }
             }
             require(wrapped==numbers.stream().anyMatch(n->n!=0),"Disc heading decoration count");
+
+            // Replay the actual host rows with one removed source. No live library writes.
+            replay.clear();
+            Object hiddenPair=album.getClass().getMethod("recordList",Object.class).invoke(album,scope);
+            Object hiddenRecorder=hiddenPair.getClass().getMethod("getSecond").invoke(hiddenPair);
+            args[args.length-1]=hiddenPair.getClass().getMethod("getFirst").invoke(hiddenPair);
+            builder.invoke(null,args);
+            if (ids.size()==1) {
+                hiddenRecorder.getClass().getMethod("apply",boolean.class,Map.class,f1)
+                    .invoke(hiddenRecorder,true,Map.of(),function(f1.getName(),true));
+            } else {
+                hiddenRecorder.getClass().getMethod("applyByTrack",List.class,Set.class,f2,f0,Map.class)
+                    .invoke(hiddenRecorder,ids,Set.of(ids.getFirst()),function(f2.getName(),unit),
+                        callback(f0.getName(),a->{throw new AssertionError("Unexpected album fallback");}),Map.of());
+            }
+            List<Object> remaining=new ArrayList<>();
+            for (Object[] row:replay) {
+                if (row.length!=6) continue;
+                Method keyAt=f1.getMethod("invoke",Object.class);
+                for (int n=0;n<(Integer)row[0];n++) remaining.add(keyAt.invoke(row[1],n));
+            }
+            require(remaining.equals(ids.subList(1,ids.size())), "Unexpected native rows after removal: "+remaining);
         }
+        System.out.println("PASS real single and multi-disc album lists omit the removed physical row and retain its neighbors");
         System.out.println("PASS album actions wrap only the first visible native disc heading, with an unnumbered fallback");
     }
 
@@ -1988,10 +2477,16 @@ public class HostRegressionGate {
                 Object sort=songState.getParameterTypes()[3].getEnumConstants()[0];
                 Object lateStore=type("spw.cue.SongVisibility").getConstructor(Path.class)
                     .newInstance(folder.resolve("late-song-visibility").resolve("song-visibility.txt"));
-                Object latePage=ctor.newInstance(song,function("kotlin.jvm.functions.Function0",false),
+                boolean[] hideWhole={false};
+                Object latePage=ctor.newInstance(song,callback("kotlin.jvm.functions.Function0",a->hideWhole[0]),
                     function("kotlin.jvm.functions.Function0",true),type("spw.cue.SongPageDiagnostics").getConstructor().newInstance(),
                     lateStore,function("kotlin.jvm.functions.Function2",null));
-                verifyAlreadyLoadedSongs(folder,song,latePage,sort,lateStore);
+                verifyAlreadyLoadedSongs(folder,song,latePage,sort,lateStore,hideWhole);
+                for(boolean continuous:List.of(false,true)) for(boolean drop:List.of(false,true))
+                    verifyTwelveSongReimport(folder,song,ctor,sort,drop,continuous,false,false);
+                for(boolean drop:List.of(false,true)) verifyTwelveSongReimport(folder,song,ctor,sort,drop,true,true,false);
+                verifyTwelveSongReimport(folder,song,ctor,sort,false,true,false,true);
+                verifyTwelveSongReimport(folder,song,ctor,sort,false,true,false,true,true);
                 Object grouped=song.getClass().getMethod("filterTracks",List.class,Object.class,boolean.class,String.class)
                     .invoke(song,List.of(source,normal),sort,false,"");
                 List<?> artistGroups=(List<?>)song.getClass().getMethod("groupEntities",Object.class).invoke(song,grouped);

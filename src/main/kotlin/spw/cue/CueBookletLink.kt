@@ -40,6 +40,22 @@ internal class CueBookletLink(
         val cues = resolve(sources.map { it.item.id }, ::available).associateBy { it.trackId }
         val (ordered, labels) = project(sources, cues)
         val items = ordered.map { it.source.entity as MediaItem }.distinctBy { it.id }
+        // A booklet may remain open across removals. Keep its labels stable but validate
+        // every action against current playback exclusions, including pending writes.
+        val omitted = items.size < sources.distinctBy { it.item.id }.size
+        fun queue(excluded: Set<String>): List<MediaItem> {
+            if (excluded.isEmpty() || ordered.none { it.removed(excluded) }) return items
+            val ids = ordered.asSequence().filterNot { it.removed(excluded) }.map { it.source.id }.toSet()
+            return items.filter { it.id in ids }
+        }
+        val play: (OrderedSong, Boolean, Boolean) -> Unit = { row, change, replace ->
+            val excluded = CueRemoval.playbackExclusions()
+            if (!row.removed(excluded)) {
+                val kept = queue(excluded)
+                start(row.source.entity as MediaItem, row.cue?.startMs ?: 0L, change,
+                    replace || omitted || kept.size != items.size, kept)
+            }
+        }
         if (!available()) return null
         val control = BiFunction<String, Any, Boolean> { verb, value ->
             val args = value as? Map<*, *>
@@ -55,9 +71,7 @@ internal class CueBookletLink(
                 val now = playingItem()
                 val id = args["id"] as? String
                 val frame = (args["frame"] as? Number)?.toLong()
-                val play: (OrderedSong, Boolean, Boolean) -> Unit = { row, change, replace ->
-                    start(row.source.entity as MediaItem, row.cue?.startMs ?: 0L, change, replace, items)
-                }
+                val excluded = CueRemoval.playbackExclusions()
                 when (verb) {
                     "enter", "sync" -> {
                         if (now == null || now.id != id || verb == "sync" && owner != token) false else {
@@ -67,13 +81,13 @@ internal class CueBookletLink(
                             val observed = locateFrame(ordered, now.id, frame?.takeIf { it >= 0 }
                                 ?: current()?.takeIf { it.audio == LibraryProbe.pathOf(now) }?.startFrame, position(now.id))
                             val index = indexOf(ordered, id, observed)
-                            if (index >= 0) CueSongOrder.remember(ordered, index, { available() && owner == token }, play)
+                            if (index >= 0 && !ordered[index].removed(excluded)) CueSongOrder.remember(ordered, index, { available() && owner == token }, play)
                             true
                         }
                     }
                     "play" -> {
                         val index = indexOf(ordered, id, frame)
-                        if (owner != token || index < 0) false else {
+                        if (owner != token || index < 0 || ordered[index].removed(excluded)) false else {
                             CueAlbumSequence.clear()
                             CueSongOrder.start(ordered, index, { available() && owner == token }, replaceQueue = false,
                                 switchSource = now?.id != id, play = play)

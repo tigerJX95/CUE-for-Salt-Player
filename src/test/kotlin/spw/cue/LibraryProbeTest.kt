@@ -2,6 +2,7 @@ package spw.cue
 
 import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint.MediaItem
 import com.xuncorp.spw.workshop.api.WorkshopApi
+import com.xuncorp.spw.workshop.api.Channel
 import com.xuncorp.spw.workshop.api.PluginPermission
 import com.xuncorp.spw.workshop.api.PluginPermissionDeniedException
 import com.xuncorp.spw.workshop.api.hook.HookRegistrar
@@ -490,6 +491,215 @@ class LibraryProbeTest {
         val conflict = requireNotNull(LibraryProbe.inspectPlayingAlbum(first, audio) { true })
         assertEquals(listOf("Shared first"), conflict.result.sheet.tracks.map { it.title })
         assertEquals(listOf(first), conflict.result.matches.values.toList())
+    }
+
+    private fun recoveryFixture(): ProbeResult {
+        val discs = (1..2).map { disc ->
+            val root = temp.newFolder("CD$disc").toPath()
+            val audio = Files.createFile(root.resolve("image.wav"))
+            Files.writeString(root.resolve("image.cue"), buildString {
+                appendLine("FILE image.wav WAVE")
+                for (i in 1..13) {
+                    appendLine("  TRACK ${i.toString().padStart(2, '0')} AUDIO")
+                    appendLine("    INDEX 01 00:${(i - 1).toString().padStart(2, '0')}:00")
+                }
+            })
+            item(audio, "cd$disc")
+        }
+        WorkshopApi.instance = Host(null, discs)
+        return LibraryProbe.inspectAlbum(discs.map { it.id }) { true }
+    }
+
+    @Test fun legacyZeroAlbumRestoresBothDiscsWithoutReimportAndKeepsChannelIsolation() {
+        val inspection = recoveryFixture()
+        val ids = listOf("cd1", "cd2")
+        val groups = ids.map { listOf(it) }
+        val sources = checkNotNull(inspection.albumRecognition)
+        val cues = sources.associate {
+            inspection.matches.getValue(it.audio).id to AlbumCue(it.tracks, it.durationMs)
+        }
+        fun count() = albumHeaderCount(groups, cues.mapValues { CueRemoval.visibleAlbum(it.value).tracks.size })
+        val keys = inspection.sheet.tracks.mapTo(linkedSetOf(), SongVisibility::key)
+        assertEquals(26, keys.size)
+        val unrelated = (1..113).mapTo(hashSetOf()) { it.toString().padStart(64, '0') }
+        val file = temp.root.toPath().resolve("hidden.txt")
+        val legacy = SongVisibility(file)
+        legacy.remove(unrelated + keys)
+        legacy.hide(keys.first())
+        val steam = SongVisibility(file, Channel.Steam)
+        val ms = SongVisibility(file, Channel.MS)
+        CueRemoval.bind(steam)
+        try {
+            SwingUtilities.invokeAndWait {}
+            assertEquals(139, steam.playbackExclusions().size)
+            assertEquals(AlbumHeaderCount(2, 0), count())
+            val plan = checkNotNull(inspection.albumRecovery(ids, steam.playbackExclusions()))
+            assertEquals(keys, plan.keys)
+            assertEquals(26, plan.rows.values.toSet().size)
+            assertEquals(plan, LibraryProbe.inspectAlbum(ids) { true }.albumRecovery(ids, steam.playbackExclusions()))
+            steam.recoverAlbum(plan)
+            SwingUtilities.invokeAndWait {}
+            assertEquals(AlbumHeaderCount(2, 26), count())
+            assertEquals(unrelated, steam.playbackExclusions())
+            assertEquals(setOf(keys.first()), steam.recovery.value.hiddenInSongs)
+            assertEquals(25, keys.count { it !in steam.hidden.value })
+            assertEquals(139, ms.playbackExclusions().size)
+            assertEquals(unrelated, SongVisibility(file, Channel.Steam).playbackExclusions())
+            assertNull(inspection.albumRecovery(ids, steam.playbackExclusions()))
+            ms.recoverAlbum(plan)
+            ms.remove(keys.last())
+            assertEquals(unrelated, steam.playbackExclusions())
+            assertEquals(unrelated + keys.last(), SongVisibility(file, Channel.MS).playbackExclusions())
+            assertEquals(139, SongVisibility(file).playbackExclusions().size)
+        } finally {
+            CueRemoval.bind(null)
+            SwingUtilities.invokeAndWait {}
+        }
+    }
+
+    @Test fun recoveryRejectsChangedRecordsAndSkipsUnreadablePartialOrUnrelatedSources() {
+        val inspection = recoveryFixture()
+        val ids = listOf("cd1", "cd2")
+        val tracks = inspection.sheet.tracks
+        val keys = tracks.mapTo(linkedSetOf(), SongVisibility::key)
+        val file = temp.root.toPath().resolve("hidden.txt")
+        val store = SongVisibility(file, Channel.Steam)
+        store.remove(keys)
+        val plan = checkNotNull(inspection.albumRecovery(ids, keys))
+        val first = checkNotNull(inspection.albumRecovery(ids.take(1), keys))
+        assertEquals(13, first.keys.size)
+        assertNull(inspection.copy(albumRecognition = null).albumRecovery(ids, keys))
+        assertNull(inspection.albumRecovery(listOf("unrelated"), keys))
+        assertNull(inspection.albumRecovery(ids, emptySet()))
+        store.restoreRemoved(setOf(keys.last()))
+        assertThrows(IllegalStateException::class.java) { store.recoverAlbum(plan) }
+        assertEquals(keys - keys.last(), store.playbackExclusions())
+        assertEquals(first.keys, inspection.albumRecovery(ids, store.playbackExclusions())?.keys)
+        Files.delete(tracks.last().audio)
+        val changed = LibraryProbe.inspectAlbum(ids) { true }
+        assertEquals(first.keys, changed.albumRecovery(ids, keys)?.keys)
+        assertTrue(changed.albumRecovery(ids, keys) != plan)
+        store.recoverAlbum(first)
+        assertEquals(keys - keys.last() - first.keys, store.playbackExclusions())
+    }
+
+    @Test fun emptyChannelFileDoesNotResurrectLegacyRecordsAfterRestart() {
+        val inspection = recoveryFixture()
+        val file = temp.root.toPath().resolve("hidden.txt")
+        val keys = inspection.sheet.tracks.mapTo(hashSetOf(), SongVisibility::key)
+        SongVisibility(file).remove(keys)
+        val ms = SongVisibility(file, Channel.MS)
+        ms.recoverAlbum(checkNotNull(inspection.albumRecovery(listOf("cd1", "cd2"), keys)))
+        assertTrue(SongVisibility(file, Channel.MS).playbackExclusions().isEmpty())
+        assertEquals(keys, SongVisibility(file, Channel.Steam).playbackExclusions())
+    }
+
+    @Test fun openingLegacyEmptyAlbumRepairsBothDiscsWithoutManagerAndOnlyOnce() {
+        val result = recoveryFixture()
+        val ids = listOf("cd1", "cd2")
+        val sources = LibraryProbe.findAlbumCueSources(ids) { true }
+        val keys = result.sheet.tracks.mapTo(hashSetOf(), SongVisibility::key)
+        val file = temp.root.toPath().resolve("hidden.txt")
+        val unrelated = "f".repeat(64)
+        val legacy = SongVisibility(file)
+        legacy.remove(keys + unrelated)
+        legacy.hide(keys.first())
+        val store = SongVisibility(file, Channel.Steam)
+        fun count() = albumHeaderCount(ids.map { listOf(it) },
+            sources.associate { it.trackId to CueRemoval.visibleAlbum(it.cue).tracks.size })
+        CueRemoval.bind(store)
+        try {
+            assertEquals(AlbumHeaderCount(2, 0), count())
+            val plan = checkNotNull(store.legacyAlbumRecovery(ids, sources) { true })
+            store.recoverAlbum(plan, automatic = true)
+            SwingUtilities.invokeAndWait {}
+            assertEquals(AlbumHeaderCount(2, 26), count())
+            assertEquals(setOf(unrelated), store.playbackExclusions())
+            assertEquals(1, store.recovery.value.hiddenInSongs.size)
+            val reopened = SongVisibility(file, Channel.Steam)
+            assertNull(reopened.legacyAlbumRecovery(ids, sources) { true })
+            assertEquals(setOf(unrelated), reopened.playbackExclusions())
+            assertEquals(keys + unrelated, SongVisibility(file, Channel.MS).playbackExclusions())
+            assertEquals(keys + unrelated, SongVisibility(file).playbackExclusions())
+            reopened.remove(keys)
+            val next = SongVisibility(file, Channel.Steam)
+            assertNull(next.legacyAlbumRecovery(ids, sources) { true })
+            assertEquals(keys + unrelated, next.playbackExclusions())
+            assertThrows(IllegalStateException::class.java) { next.recoverAlbum(plan, automatic = true) }
+        } finally {
+            CueRemoval.bind(null)
+            SwingUtilities.invokeAndWait {}
+        }
+    }
+
+    @Test fun priorManualRecoveryDoesNotStrandUnchangedLegacyAlbumsInChannelCopy() {
+        val result = recoveryFixture()
+        val ids = listOf("cd1", "cd2")
+        val sources = LibraryProbe.findAlbumCueSources(ids) { true }
+        val file = temp.root.toPath().resolve("hidden.txt")
+        val keys = result.sheet.tracks.mapTo(hashSetOf(), SongVisibility::key)
+        val old = "a".repeat(64)
+        val local = "b".repeat(64)
+        SongVisibility(file).remove(keys + old)
+        Files.write(file.resolveSibling("removed-cue-tracks-ms.txt"), keys + local)
+        val store = SongVisibility(file, Channel.MS)
+        assertTrue(!store.canRecoverLegacy(setOf(local)))
+        store.remove("c".repeat(64))
+        val copy = SongVisibility(file, Channel.MS)
+        val plan = checkNotNull(copy.legacyAlbumRecovery(ids, sources) { true })
+        copy.recoverAlbum(plan, automatic = true)
+        assertEquals(setOf(local, "c".repeat(64)), copy.playbackExclusions())
+        assertEquals(keys + old, SongVisibility(file).playbackExclusions())
+    }
+
+    @Test fun incompleteOrChangedAlbumNeverClearsRecordsOnOpen() {
+        val result = recoveryFixture()
+        val ids = listOf("cd1", "cd2")
+        val sources = LibraryProbe.findAlbumCueSources(ids) { true }
+        val file = temp.root.toPath().resolve("hidden.txt")
+        val keys = result.sheet.tracks.mapTo(hashSetOf(), SongVisibility::key)
+        val old = SongVisibility(file)
+        old.remove(keys - keys.first())
+        val store = SongVisibility(file, Channel.MS)
+        assertNull(store.legacyAlbumRecovery(ids, sources) { true })
+        old.remove(keys)
+        store.refresh()
+        assertNull(store.legacyAlbumRecovery(ids, sources) { false })
+        assertNull(store.legacyAlbumRecovery(ids + "ordinary", sources) { true })
+        assertNull(store.legacyAlbumRecovery(ids, sources.take(1)) { true })
+        assertNull(store.legacyAlbumRecovery(ids, sources.map { it.copy(cue = it.cue.copy(durationMs = 0)) }) { true })
+        val plan = checkNotNull(store.legacyAlbumRecovery(ids, sources) { true })
+        store.reserveRemoval(keys).use {
+            assertNull(store.legacyAlbumRecovery(ids, sources) { true })
+            assertThrows(IllegalStateException::class.java) { store.recoverAlbum(plan, automatic = true) }
+        }
+        val sheet = checkNotNull(result.albumRecognition?.first()?.cue)
+        Files.writeString(sheet, Files.readString(sheet).replace("00:12:00", "00:13:00"))
+        assertNull(store.legacyAlbumRecovery(ids, sources) { true })
+        Files.delete(sources.first().audio)
+        assertNull(store.legacyAlbumRecovery(ids, sources) { true })
+        assertEquals(keys, store.playbackExclusions())
+    }
+
+    @Test fun freshRemovalOrConcurrentReconfirmationBlocksAutomaticRecovery() {
+        val result = recoveryFixture()
+        val ids = listOf("cd1", "cd2")
+        val sources = LibraryProbe.findAlbumCueSources(ids) { true }
+        val file = temp.root.toPath().resolve("hidden.txt")
+        val keys = result.sheet.tracks.mapTo(hashSetOf(), SongVisibility::key)
+        val ms = SongVisibility(file, Channel.MS)
+        ms.remove(keys)
+        assertNull(ms.legacyAlbumRecovery(ids, sources) { true })
+        SongVisibility(file).remove(keys)
+        val steam = SongVisibility(file, Channel.Steam)
+        val plan = checkNotNull(steam.legacyAlbumRecovery(ids, sources) { true })
+        SongVisibility(file, Channel.Steam).remove(keys.first())
+        assertThrows(IllegalStateException::class.java) { steam.recoverAlbum(plan, automatic = true) }
+        assertNull(steam.legacyAlbumRecovery(ids, sources) { true })
+        assertEquals(keys, steam.playbackExclusions())
+        assertNull(SongVisibility(file, Channel.MS).legacyAlbumRecovery(ids, sources) { true })
+        steam.recoverAlbum(plan)
+        assertTrue(steam.playbackExclusions().isEmpty())
     }
 
     private fun item(path: Path, id: String) =

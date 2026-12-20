@@ -54,6 +54,17 @@ internal class HostCueQueue {
         Modifier.isStatic(it.modifiers) || Modifier.isFinal(it.modifiers) && it.type == String::class.java
     }
 
+    // A matching size or ID alone is insufficient after a drag, album switch or reimport.
+    fun holdsExactly(items: List<Any>): Boolean = flow.value?.let { holdsExactly(it, items) } == true
+
+    fun holdsExactly(state: Any, items: List<Any>): Boolean {
+        if (!immutableMedia) return false
+        val wrapped = fields[1].invoke(state) as List<*>
+        if (wrapped.size != items.size || wrapped.size > 100_000) return false
+        var i = 0
+        return wrapped.all { entry.invoke(it) === items[i++] }
+    }
+
     fun snapshot(state: Any): Snapshot = snapshot(state, null)
 
     fun snapshot(state: Any, previous: Snapshot?): Snapshot {

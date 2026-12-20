@@ -54,6 +54,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
+internal fun hideAlbumSource(cue: AlbumCue?, hideWhole: Boolean): Boolean =
+    cue != null && cue.tracks.isNotEmpty() && (hideWhole || CueRemoval.fullyRemoved(cue))
+
+internal fun albumPlaybackSources(
+    tracks: List<AlbumHookTarget.Track>, matches: Map<String, AlbumCue>
+): List<AlbumHookTarget.Track> {
+    if (matches.isEmpty()) return tracks
+    val removed = matches.filterValues(CueRemoval::fullyRemoved).keys
+    return if (removed.isEmpty()) tracks else tracks.filterNot { it.id in removed }
+}
+
 private val albumCueRowStyle = TextStyle(
     fontSize = 16.sp,
     fontWeight = FontWeight.Normal,
@@ -104,7 +115,7 @@ internal class NativeAlbumCue(
             call.setResult(result)
             val ids = tracks.map { it.id }
             list.placeAlbumActions(target::isVisibleDiscHeading, { heading ->
-                if (active()) AlbumCueActions({ refreshAlbum(ids) }, { openAlbum(ids) }, heading)
+                if (active()) AlbumCueActions({ refreshAlbum(ids) }, { openAlbum(ids) }, hasRemovedDisc(ids), heading)
                 else heading()
             }, { appendAlbumActions(scope, ids) })
             val revision = refresh.revision(ids)
@@ -113,14 +124,12 @@ internal class NativeAlbumCue(
                 val byId = tracks.associateBy { it.id }
                 val request = loadDiscMatches(ids, revision)
                 val matches = discMatches?.takeIf { it.first === request }?.second.orEmpty()
-                val hiddenIds = if (hideWholeTrack()) {
-                    matches.filterValues { CueRemoval.visibleAlbum(it).tracks.isNotEmpty() }.keys
-                } else {
-                    emptySet()
-                }
-                val knownSequence = albumSequence(tracks, matches)
+                val hideWhole = hideWholeTrack()
+                val hiddenIds = matches.filterValues { hideAlbumSource(it, hideWhole) }.keys
+                val context = albumPlaybackSources(tracks, matches)
+                val knownSequence = albumSequence(context, matches)
                 list.applyByTrack(ids, hiddenIds, append = { id, hidden ->
-                    appendDisc(scope, byId.getValue(id), hidden, matches[id], revision, knownSequence, tracks)
+                    appendDisc(scope, byId.getValue(id), hidden, matches[id], revision, knownSequence, context)
                 }, appendFallback = {
                     appendMultiDisc(scope, tracks, revision)
                 }, cues = matches)
@@ -130,10 +139,10 @@ internal class NativeAlbumCue(
             cancelDiscLookup()
             val match = MatchedAlbum(page, track.id, revision)
             val album = matchedAlbum?.takeIf { it.first == match }?.second
-            val hide = hideWholeTrack() && album != null && CueRemoval.visibleAlbum(album).tracks.isNotEmpty()
+            val hide = hideAlbumSource(album, hideWholeTrack())
             val cues = if (album == null) emptyMap() else mapOf(track.id to album)
             list.apply(hide, cues) { hidden ->
-                append(scope, match, track, hidden, compact = true)
+                append(scope, match, track, hidden, compact = true) || CueRemoval.fullyRemoved(album)
             }
         } catch (error: Exception) {
             report("构建专辑分轨区失败：${error.javaClass.simpleName}")
@@ -192,10 +201,15 @@ internal class NativeAlbumCue(
         discLookup = null
     }
 
+    private fun hasRemovedDisc(ids: List<String>): Boolean {
+        if (ids.size == 1) return CueRemoval.fullyRemoved(matchedAlbum?.takeIf { it.first.trackId == ids.first() }?.second)
+        return discMatches?.takeIf { it.first.ids == ids }?.second?.values?.any { CueRemoval.fullyRemoved(it) } == true
+    }
+
     private fun appendAlbumActions(scope: Any, ids: List<String>) {
         try {
             target.appendCue(scope, "album-actions:${ids.first()}") {
-                if (active()) AlbumCueActions({ refreshAlbum(ids) }, { openAlbum(ids) })
+                if (active()) AlbumCueActions({ refreshAlbum(ids) }, { openAlbum(ids) }, hasRemovedDisc(ids))
             }
         } catch (error: Exception) {
             report("追加 CUE 管理操作失败：${error.javaClass.simpleName}")
@@ -228,7 +242,8 @@ internal class NativeAlbumCue(
         target.appendCue(scope, ids.joinToString(prefix = "multi-disc:", separator = ",") { "${it.length}:$it" }) {
             if (active()) {
                 MultiDiscCueRows(ids, revision, active, report, currentTrack) { id, matches ->
-                    byId[id]?.let { playbackFor(it, albumSequence(tracks, matches), tracks) }
+                    val context = albumPlaybackSources(tracks, matches)
+                    byId[id]?.let { playbackFor(it, albumSequence(context, matches), context) }
                 }
             }
         }
@@ -242,7 +257,8 @@ internal class NativeAlbumCue(
             val audio = cue.tracks.firstOrNull()?.audio ?: return@map null
             if (cue.durationMs <= 0 || cue.tracks.any { it.audio != audio }) return@map null
             CueAlbumSequence.Disc(track.id, audio, cue) { position, switchSource ->
-                playback.playAt(track, position, switchSource, tracks, replaceQueue = true)
+                val queue = albumPlaybackSources(tracks, matches)
+                if (track in queue) playback.playAt(track, position, switchSource, queue, replaceQueue = true)
             }
         }
         return if (discs.any { it != null }) CueAlbumSequence(discs, active = active) else null
@@ -295,7 +311,7 @@ internal class NativeAlbumCue(
 
 @Composable
 private fun AlbumCueActions(
-    refresh: () -> Unit, open: () -> Unit, heading: (@Composable () -> Unit)? = null
+    refresh: () -> Unit, open: () -> Unit, removed: Boolean, heading: (@Composable () -> Unit)? = null
 ) {
     val refreshInteraction = remember { MutableInteractionSource() }
     val openInteraction = remember { MutableInteractionSource() }
@@ -303,7 +319,7 @@ private fun AlbumCueActions(
     val openHovered by openInteraction.collectIsHoveredAsState()
     val theme = nativeSongRowTheme()
     val refreshHint = "重新识别本专辑的 CUE"
-    val openHint = "管理本专辑的分轨"
+    val openHint = if (removed) "已识别到整碟移除记录，点击核对并恢复" else "管理本专辑的分轨"
     Row(
         Modifier.fillMaxWidth().padding(end = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -323,7 +339,7 @@ private fun AlbumCueActions(
             }
         }
         AlbumCueAction("重新识别 CUE", refreshHint, refreshInteraction, refresh)
-        AlbumCueAction("管理分轨", openHint, openInteraction, open)
+        AlbumCueAction(if (removed) "管理分轨 · 可恢复" else "管理分轨", openHint, openInteraction, open)
     }
 }
 

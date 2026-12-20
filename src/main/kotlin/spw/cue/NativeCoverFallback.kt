@@ -52,6 +52,7 @@ internal class NativeCoverFallback private constructor(
     fun install(
         active: () -> Boolean, trackIds: (List<*>) -> List<List<String>>, refresh: AlbumCueRefresh,
         artwork: () -> NativeAlbumCue.Artwork?,
+        onAlbumRead: (List<String>, List<AlbumCueSource>) -> Unit,
         report: (String) -> Unit, reportStatistics: (String) -> Unit
     ): AutoCloseable {
         val header = checkNotNull(albumHeader) { "未找到专辑详情封面调用" }
@@ -79,7 +80,7 @@ internal class NativeCoverFallback private constructor(
             registrar.replaceComposable(
                 caller.name, header.entry.name, header.decorator.name, header.entry.composeParameters(), 50
             ) { call ->
-                albumHeader(call, header, trackIds, active, refresh, report, statistics, reportStatistics)
+                albumHeader(call, header, trackIds, active, refresh, onAlbumRead, report, statistics, reportStatistics)
             }
         } catch (error: Throwable) {
             runCatching { imageHook.close() }
@@ -243,7 +244,7 @@ internal class NativeCoverFallback private constructor(
     @Composable
     private fun albumHeader(
         call: UiHookCall, header: Header, trackIds: (List<*>) -> List<List<String>>, active: () -> Boolean,
-        refresh: AlbumCueRefresh,
+        refresh: AlbumCueRefresh, onAlbumRead: (List<String>, List<AlbumCueSource>) -> Unit,
         report: (String) -> Unit, statistics: AlbumHeaderStatistics?, reportStatistics: (String) -> Unit
     ) {
         val groups = call.arguments.firstOrNull()?.let { state ->
@@ -254,7 +255,18 @@ internal class NativeCoverFallback private constructor(
             produceState<List<AlbumCueSource>>(emptyList()) {
                 try {
                     val loaded = runInterruptible(gridReads) {
-                        LibraryProbe.findAlbumCueSources(ids, active)
+                        val sources = LibraryProbe.findAlbumCueSources(ids, active)
+                        if (active() && sources.isNotEmpty()) try {
+                            onAlbumRead(ids, sources)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: InterruptedException) {
+                            throw error
+                        } catch (error: Exception) {
+                            // A failed migration must not hide the original album or manual recovery.
+                            CueSessionTrace.add("旧记录自动恢复已跳过 ${error.javaClass.simpleName}")
+                        }
+                        sources
                     }
                     if (active()) value = loaded
                 } catch (error: CancellationException) {
@@ -280,7 +292,9 @@ internal class NativeCoverFallback private constructor(
         SideEffect {
             if (active() && statistics != null) {
                 val status = when {
-                    projected != null && counts != null -> "已应用 · ${counts.discs} 碟 · ${counts.tracks} 轨"
+                    projected != null && counts != null -> "已应用 · ${counts.discs} 碟 · ${counts.tracks} 轨" +
+                        if (counts.tracks == 0 && sources.isNotEmpty() && sources.all { CueRemoval.fullyRemoved(it.cue) })
+                            " · ${sources.sumOf { it.cue.tracks.size }} 条分轨均已移除，可在专辑详情恢复" else ""
                     displayState?.isFailure == true -> "无法构建统计视图，沿用原生计数"
                     else -> "未识别到可统计的分轨，沿用原生计数"
                 }

@@ -35,6 +35,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -137,7 +140,9 @@ internal fun ProbeWindowContent(
     onCopyRecognition: (String) -> Boolean,
     visibility: SongVisibilityRecords,
     onRestoreHiddenSongs: (Set<String>?) -> Unit,
-    onSeek: () -> Unit
+    onSeek: () -> Unit,
+    onCleanup: (suspend (CueCleanup?) -> CueCleanup)? = null,
+    onRecoverAlbum: ((AlbumRecovery) -> Unit)? = null
 ) {
     val panelShape = SaltTheme.shapes.medium
     val tracks = result?.sheet?.tracks.orEmpty()
@@ -145,7 +150,7 @@ internal fun ProbeWindowContent(
     val recognition = if (diagnostics && !showingApi) remember(result?.albumRecognition, visibility, showCueSongs) {
         result?.albumRecognition?.let { describeAlbumCueRecognition(it, visibility, showCueSongs) }
     } else null
-    var copyStatus by remember(recognition?.text) { mutableStateOf("") }
+    var copyStatus by remember(recognition?.text, showingApi, diagnostics) { mutableStateOf("") }
     val viewKey = managedAlbumIds ?: result
     val search = remember(viewKey) { TextFieldState() }
     val query = search.text.toString()
@@ -153,6 +158,9 @@ internal fun ProbeWindowContent(
     val trackKeys = remember(tracks) { tracks.map(SongVisibility::key) }
     val managedKeys = remember(trackKeys, visibility.removedFromLibrary) {
         trackKeys.filterTo(hashSetOf()) { it !in visibility.removedFromLibrary }
+    }
+    val recoveryPlan = remember(managedAlbumIds, result, visibility.removedFromLibrary) {
+        managedAlbumIds?.let { result?.albumRecovery(it, visibility.removedFromLibrary) }
     }
     val filteredTracks = remember(tracks, trackKeys, query, filter, visibility) {
         filterManagedCueTracks(tracks, trackKeys, query, filter, visibility)
@@ -196,19 +204,55 @@ internal fun ProbeWindowContent(
         }
 
         if (diagnostics) {
+            val scope = rememberCoroutineScope()
+            var reviewing by remember { mutableStateOf(false) }
+            var plan by remember { mutableStateOf<CueCleanup?>(null) }
+            var message by remember { mutableStateOf<String?>(null) }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 ProbeAction(
                     if (showingApi) "CUE 诊断" else "原生接口报告",
                     onClick = onShowApi
                 )
+                ProbeAction("复制多选与随机记录") {
+                    copyStatus = if (onCopyRecognition(CueSessionTrace.report())) "已复制" else "复制失败"
+                }
+                if (message != null && !reviewing) ProbeAction(if (plan != null) "取消" else "关闭结果") {
+                    plan = null
+                    message = null
+                }
+                if (onCleanup != null && (visibility.removedFromLibrary.isNotEmpty() || plan != null)) {
+                    val previous = plan
+                    if (previous != null) ProbeText("核对下方文件后再确认", colors.secondary, 12)
+                    ProbeAction(if (previous == null) "检查残留整轨" else "确认移除 ${previous.sources.size} 个整轨",
+                        enabled = !busy && !reviewing) {
+                        reviewing = true
+                        plan = null
+                        message = "正在核对整轨与分轨记录…"
+                        scope.launch {
+                            try {
+                                val review = onCleanup(previous)
+                                if (previous == null) {
+                                    plan = review.takeIf { it.sources.isNotEmpty() }
+                                    message = review.preview
+                                } else message = "已提交椒盐处理，受歌单保护的整轨可能保留。"
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (error: Exception) {
+                                message = error.message ?: "无法处理整轨，请重新检查"
+                            } finally {
+                                reviewing = false
+                            }
+                        }
+                    }
+                }
                 if (showingApi) ProbeAction("重新注册专辑页", onClick = onRetry)
                 if (recognition != null) {
                     ProbeAction("重新识别 CUE", enabled = !busy, onClick = onDiscover)
                     ProbeAction("复制诊断摘要", enabled = !busy) {
                         copyStatus = if (onCopyRecognition(recognition.text)) "已复制" else "复制失败"
                     }
-                    if (copyStatus.isNotEmpty()) ProbeText(copyStatus, colors.secondary, 12)
                 }
+                if (copyStatus.isNotEmpty()) ProbeText(copyStatus, colors.secondary, 12)
             }
             if (recognition != null && recognition.recoveryKeys.isNotEmpty()) {
                 ProbeAction("恢复本专辑（${recognition.recoveryKeys.size}）", enabled = !busy) {
@@ -220,15 +264,18 @@ internal fun ProbeWindowContent(
                     ProbeAction("开始歌曲页诊断", onClick = onDiagnoseSongs)
                     ProbeAction("本次试挂载分轨", onClick = onMountSongs)
                     ProbeAction("刷新报告", onClick = onRefreshReport)
+                    ProbeAction("复制原生接口报告", enabled = report.isNotBlank()) {
+                        copyStatus = if (onCopyRecognition(report)) "已复制" else "复制失败"
+                    }
                 }
             }
-            key(showingApi) {
+            key(showingApi, message) {
                 val scroll = rememberScrollState()
                 Box(Modifier.weight(1f).fillMaxWidth().clip(panelShape).background(colors.panel).border(1.dp, colors.border, panelShape)) {
                     SelectionContainer(
                         Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 16.dp, top = 12.dp, end = 20.dp, bottom = 12.dp)
                     ) {
-                        val content = when {
+                        val content = message ?: when {
                             recognition == null -> report.ifBlank { status }
                             busy -> "$status\n\n${recognition.text}"
                             else -> recognition.text
@@ -257,6 +304,25 @@ internal fun ProbeWindowContent(
                 )
             }
 
+            if (recoveryPlan != null && onRecoverAlbum != null && !busy) {
+                var confirm by remember(recoveryPlan) { mutableStateOf(false) }
+                val n = recoveryPlan.keys.size
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    ProbeText(if (confirm) "仅恢复本专辑这 $n 轨，保留歌曲页隐藏设置。"
+                        else "已识别 ${recoveryPlan.files.size} 个音频的 $n 条分轨，均命中移除记录。",
+                        colors.text, 13, Modifier.weight(1f), lines = 2)
+                    if (confirm) {
+                        ProbeAction("取消") { confirm = false }
+                        ProbeAction("确认恢复", primary = true) {
+                            confirm = false
+                            search.clearText()
+                            filter = CueTrackStatusFilter.All
+                            onRecoverAlbum(recoveryPlan)
+                        }
+                    } else ProbeAction("恢复本专辑分轨", primary = true) { confirm = true }
+                }
+            }
             if (managedKeys.isNotEmpty()) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -339,7 +405,13 @@ internal fun ProbeWindowContent(
                 if (filteredTracks.isEmpty()) {
                     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         ProbeText(
-                            if (busy) "正在读取 CUE…" else if (managedKeys.isEmpty()) "暂无分轨" else "没有匹配的分轨",
+                            when {
+                                busy -> "正在读取 CUE…"
+                                managedKeys.isNotEmpty() -> "没有匹配的分轨"
+                                recoveryPlan != null -> "分轨已从曲库移除。可在上方恢复，无需重新导入音频。"
+                                tracks.isNotEmpty() -> "分轨已从曲库移除，请在专辑详情中管理或重新导入整轨。"
+                                else -> "暂无分轨"
+                            },
                             colors.secondary, 15, alignment = TextAlign.Center
                         )
                     }

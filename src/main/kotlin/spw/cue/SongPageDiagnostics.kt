@@ -2,6 +2,7 @@ package spw.cue
 
 internal class SongPageDiagnostics {
     @Volatile var registration = "未启动 · 歌曲页接入默认关闭"
+    @Volatile var reimport: String? = null
     @Volatile var playback = "尚未点播分轨"
     @Volatile var selfCheck = "尚未运行 · 点击「开始歌曲页诊断」"
     @Volatile var artistPage = "尚未接入"
@@ -165,6 +166,7 @@ internal class SongPageDiagnostics {
         appendLine("界面绘制  $render")
         appendLine("WAV 整轨封面  $wholeArtwork")
         appendLine("分轨点播  $playback")
+        reimport?.let { appendLine("重新导入  $it") }
         error?.let { appendLine("最近错误  $it") }
     }.trimEnd()
 }

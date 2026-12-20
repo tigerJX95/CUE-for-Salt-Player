@@ -38,6 +38,7 @@ internal class NativeCueShuffle(
     @Volatile private var pool: Pool? = null
     private var pending: CuePendingTransition? = null
     private val history = ArrayDeque<CueShuffleEntry>()
+    private var historyVersion = CueSongOrder.importChanges.value
     @Volatile private var closed = false
     private val bypass = ThreadLocal<Boolean>()
 
@@ -56,11 +57,13 @@ internal class NativeCueShuffle(
                             val item = host.current.value
                             val id = item?.let { host.id.invoke(it) as? String }
                             val audio = item?.let { LibraryProbe.localPath(host.path.invoke(it) as? String) }
+                            CueSongOrder.beforeNavigation(mode, id, audio, if (direction > 0) "下一首" else "上一首", queue::snapshot)
                             if (CueSongOrder.step(mode, id, audio, direction, removed(), ::pause)) {
                                 pending = null
                                 call.setResult(null)
                                 return@before
                             }
+                            if (mode == "Random") CueSessionTrace.add("手动随机 · 转宿主候选=${pool?.candidates?.entries?.size ?: 0}")
                             if (isWholeFile(item)) return@before
                             if (mode != "Random" && !atSourceEdge(direction)) return@before
                             if (EventQueue.isDispatchThread()) {
@@ -92,10 +95,14 @@ internal class NativeCueShuffle(
             }
             try {
                 hooks += HostPlaybackEnd.install(active, ::playbackMode, { mode ->
-                    orderedCursor(mode)?.let { advanceOrdered(it, mode, 1, atFileEnd = true) } == true ||
+                    val handled = navigationCursor(mode, "自然结束")?.let { advanceOrdered(it, mode, 1, atFileEnd = true) } == true ||
                         CueAlbumSequence.advanceAtNativeEnd(mode) != null
+                    if (!handled && mode == "Random") {
+                        CueSessionTrace.add("自然结束 · 文件结束交还宿主", CueSessionTrace.Mark.DELEGATED_END)
+                    }
+                    handled
                 }, { mode ->
-                    orderedCursor(mode) != null || CueAlbumSequence.hasNativeSuccessor(mode)
+                    navigationCursor(mode, "预读") != null || CueAlbumSequence.hasNativeSuccessor(mode)
                 }, report)
             } catch (error: Exception) {
                 report("自然跨碟入口未就绪：${error.cause?.message ?: error.message}")
@@ -120,6 +127,7 @@ internal class NativeCueShuffle(
                     history.clear()
                     boundary.reset()
                     if (snapshot == null || !active()) return@collectLatest
+                    CueSessionTrace.add("宿主模式=$requestedMode 音源=${snapshot.sources.size}")
                     try {
                         val built = runInterruptible(Dispatchers.IO) { buildPool(snapshot, requestedRevision != appliedRevision) }
                         if (active() && playbackMode() == requestedMode && queue.matches(snapshot)) {
@@ -135,6 +143,28 @@ internal class NativeCueShuffle(
                         report("随机队列签名不匹配：${error.javaClass.simpleName}")
                     }
                 }
+            }
+            // Observe queue acknowledgement independently of cue scanning, including
+            // native source changes with no button click and no new Songs projection.
+            scope.launch {
+                combine(host.current, queue.flow, CueSongOrder.importChanges) { item, state, _ -> item to state }
+                    .collect { (item, state) ->
+                        if (!active() || item == null || state == null || !CueSongOrder.awaitingQueue() ||
+                            item !== host.current.value || state !== queue.flow.value) return@collect
+                        try {
+                            val id = host.id.invoke(item) as? String
+                            val path = LibraryProbe.localPath(host.path.invoke(item) as? String)
+                            CueSongOrder.beforeNavigation(playbackMode(), id, path, "队列更新") {
+                                queue.snapshot(state, pool?.queue)
+                            }
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Exception) {
+                            CueSessionTrace.add("宿主队列核对失败")
+                        } catch (_: LinkageError) {
+                            CueSessionTrace.add("宿主队列签名不匹配")
+                        }
+                    }
             }
             scope.launch {
                 combine(host.current, host.progress) { item, progress -> item to progress }.collect { (item, progress) ->
@@ -253,6 +283,16 @@ internal class NativeCueShuffle(
         if (ended != null) request(1, ended)
     }
 
+    private fun navigationCursor(mode: String?, action: String): CueSongOrder.Cursor? {
+        val item = host.current.value ?: return null
+        val id = host.id.invoke(item) as? String
+        val path = LibraryProbe.localPath(host.path.invoke(item) as? String)
+        CueSongOrder.beforeNavigation(mode, id, path, action, queue::snapshot)
+        val current = CueSongOrder.current(mode, id, path)
+        if (mode == "Random") CueSessionTrace.add("$action · 歌曲页=${current?.rows?.size ?: 0}")
+        return current
+    }
+
     private fun orderedCursor(
         mode: String?, item: Any? = host.current.value,
         audio: Path? = item?.let { LibraryProbe.localPath(host.path.invoke(it) as? String) }
@@ -289,21 +329,32 @@ internal class NativeCueShuffle(
         val current = ended ?: actualTrack
         val entries = data.candidates.entries
         val sequential = mode != "Random"
-        val currentEntry = if (sequential) null else entries.firstOrNull {
-            it.audio == audio && (it.track == null && current == null || it.track?.matchesPlaybackTrack(current) == true)
-        }
+        val currentEntry = if (sequential) null else data.candidates.current(audio, current)
         val excluded = removed()
         val sourceIndex = queue.currentSourceIndex(data.queue, item) ?: return false
         if (sequential && (current == null || !cueSourceEdge(data.timelines[audio]?.tracks.orEmpty(), current,
                 host.duration.invoke(progress) as Long, direction))) return false
+        // The physical queue may be unchanged when a CUE file is restored. In that
+        // case the queue flow alone cannot retire history from the reduced scope.
+        val version = CueSongOrder.importChanges.value
+        if (historyVersion != version) {
+            history.clear()
+            historyVersion = version
+        }
         val previous = if (!sequential && direction < 0) history.lastOrNull {
-            it.key !in excluded && entries.any { candidate -> candidate.key == it.key } && it.key != currentEntry?.key
+            it.key !in excluded && data.candidates.contains(it) && it.key != currentEntry?.key
         } else null
         val target = if (sequential) nextCueQueueSource(entries, sourceIndex, direction, mode, excluded)
             else previous ?: data.candidates.choose(audio, current, excluded)
         if (CueSongOrder.ownsNavigation(mode)) return true
         if (host.current.value !== item || !active() || playbackMode() != mode) return false
         if (target == null) {
+            if (!sequential && excluded.isNotEmpty() && entries.any { it.key in excluded }) {
+                // No alternative survived. Falling through would permit a raw image restart
+                // or let the audio run into the next, removed segment.
+                if (ended != null || currentEntry?.key in excluded) pause()
+                return true
+            }
             if (sequential && mode == "CircleEnd" && direction > 0) {
                 boundary.reset()
                 WorkshopApi.playback.pause()
@@ -313,16 +364,19 @@ internal class NativeCueShuffle(
             return false
         }
         try {
-            if (!sequential && previous != null) {
-                while (history.isNotEmpty()) if (history.removeLast().key == previous.key) break
-            } else if (!sequential && currentEntry != null) {
-                if (history.lastOrNull()?.key != currentEntry.key) history.addLast(currentEntry)
-                while (history.size > 128) history.removeFirst()
-            }
             boundary.reset()
             pending = CuePendingTransition(target.audio, target.track, System.nanoTime() + TimeUnit.SECONDS.toNanos(5))
             queue.play(data.queue, target.sourceIndex, target.startMs, audio != null && audio == target.audio)
-            if (!sequential) CueSongOrder.clear()
+            if (!sequential) {
+                history.recordShuffleMove(direction, previous, currentEntry)
+                val action = if (ended != null) "自然结束" else if (direction < 0) "上一首" else "下一首"
+                val choice = if (previous == null) "随机抽取" else "历史回退"
+                val kind = if (target.track == null) "普通" else "分轨"
+                val detail = if (ended != null) " 来源=分轨边界" else ""
+                CueSessionTrace.add("宿主 $action · $choice 目标=$kind 历史=${history.size}$detail",
+                    if (ended != null) CueSessionTrace.Mark.SEGMENT_END else null)
+                CueSongOrder.clear()
+            }
             report("${if (sequential) "顺序衔接" else "随机播放"} · ${target.track?.title ?: "普通歌曲"}")
             return true
         } catch (error: Exception) {

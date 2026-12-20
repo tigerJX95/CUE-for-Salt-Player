@@ -2,6 +2,19 @@
 
 [中文](CHANGELOG.md) | [English](CHANGELOG_EN.md)
 
+[v1.4.0 release notes and empty album recovery guide](README_EN.md)
+
+## v1.3.0 — 2026-12-19
+
+- **Browsing and skipping in large libraries.** Fixed an issue that could limit shuffle or list loop to one album when Songs mixed standalone FLAC files and CUE tracks. Switching modes keeps the current position in the song list. Skipping reuses resolved paths when the queue items and their order are unchanged.
+- **Playing and selecting CUE tracks.** Clicking or Shift-clicking a track uses its position in the current list to reduce lookups. When you scroll after selecting all songs, rows share a single check for context menu availability. Right-clicking checks the current selection again before opening the menu.
+- **Playback bar artwork.** Salt Player’s own artwork takes priority when switching between regular songs and CUE tracks. The plugin can scale large external and embedded JPEGs during decoding. When you skip tracks, it stops reading the previous cover. Songs, Album Details and the playback bar share decoded folder artwork and combine simultaneous requests for the same file.
+- **Track manager.** Long lists preload nearby rows as you scroll. Click the circles to select tracks, use × to clear a search, or choose Locate playback to reset filters and jump to the current track.
+- **Controls and colors.** Album actions, the Songs locator and the playback time preview use Salt Player’s SaltUI components. Text contrast adapts to row backgrounds in light and dark themes.
+- **Embedded FLAC tracks.** Songs and the shuffle queue can reuse track lists from unchanged FLAC files when rebuilding the library or queue. This works for both text and binary CUESHEET data. Scans skip large lyrics and image payloads unrelated to track discovery.
+- **Shared CUE sheets.** When the album folder contains bonus audio as well as disc folders, a single scan can reuse the same CUE sheet for both. A matching sheet next to the audio still takes priority.
+- **External lyrics.** The plugin now looks for local CUE sheets and per-track lyrics in one pass. Lines with only a line timestamp skip word-level processing. See [Where to put CUE and LRC files](README_EN.md#where-to-put-cue-and-lrc-files) for single-disc and two-disc examples.
+
 ## v1.2.0 — 2026-12-12
 
 - **External lyrics for CUE tracks.** Supports WAV, FLAC, and APE with external CUE sheets, plus text and binary CUE data embedded in FLAC. Matches per-track `.lrc` files by audio filename and track number or by track number and title, then synchronizes them in the native lyrics view.
