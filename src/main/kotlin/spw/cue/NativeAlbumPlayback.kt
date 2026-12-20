@@ -16,11 +16,37 @@ internal class NativeAlbumPlayback private constructor(
     private val queue by lazy { runCatching { HostCueQueue() }.getOrNull() }
     private val mediaConstructor by lazy { HostCatalog.media.getConstructor(*Array(6) { String::class.java }) }
 
+    private val reusable by lazy {
+        runCatching {
+            SongPlaybackList.immutable(HostCatalog.track) && SongPlaybackList.immutable(HostCatalog.media, false)
+        }.getOrDefault(false)
+    }
+    private val setList by lazy {
+        instance.type.getMethod("setPlaybackQueue", List::class.java, Int::class.javaPrimitiveType)
+    }
+
     fun playAt(
         track: AlbumHookTarget.Track, position: Long, switchSource: Boolean,
         context: List<AlbumHookTarget.Track> = emptyList(), replaceQueue: Boolean = false,
         followSongs: Boolean = false
     ) {
+        if (followSongs && context is SongPlaybackList && reusable) {
+            val prepared = if (replaceQueue) context.prepare(::nativeSource) else context.existing()
+            if (prepared != null) {
+                val index = prepared.index(context, track)
+                if (index >= 0 && (replaceQueue || prepared.distinct &&
+                        runCatching { queue?.holdsExactly(prepared.items) == true }.getOrDefault(false))) {
+                    val controller = instance.get(null)
+                    if (replaceQueue || switchSource) {
+                        // The host is free to modify the list it receives.
+                        setList.invoke(controller, ArrayList(prepared.items), index)
+                        prepare.invoke(controller)
+                    }
+                    seekAndPlay(controller, position)
+                    return
+                }
+            }
+        }
         playAt(nativeSource(track), position, switchSource, replaceQueue, context.takeIf { followSongs }) {
             context.map(::nativeSource)
         }
@@ -28,8 +54,15 @@ internal class NativeAlbumPlayback private constructor(
 
     fun playbackMode(): String? = queue?.mode()
 
+    // Read only on explicit reimport. Never reset the player just to repair a reduced queue.
+    fun randomQueue(): HostCueQueue.Snapshot? = queue?.takeIf { it.mode() == "Random" }?.snapshot()
+
+    private val modeChange by lazy {
+        instance.type.methods.single { it.name == "changePlaybackMode" && it.parameterCount == 1 }
+    }
+
     fun changeMode(mode: Enum<*>) {
-        instance.type.getMethod("changePlaybackMode", mode.declaringJavaClass).invoke(instance.get(null), mode)
+        modeChange.invoke(instance.get(null), mode)
     }
 
     fun playFromWindow(track: MediaItem, position: Long, context: List<MediaItem>) {
@@ -71,13 +104,16 @@ internal class NativeAlbumPlayback private constructor(
         val repairSingleFile = selected.sources.size > 1 && existing.size <= 1
         if (switchSource || repairSingleFile || replace) {
             if (selected.sources.size > 1) {
-                instance.type.getMethod("setPlaybackQueue", List::class.java, Int::class.javaPrimitiveType)
-                    .invoke(controller, selected.sources.map { it.media }, selected.index)
+                setList.invoke(controller, selected.sources.map { it.media }, selected.index)
             } else {
                 setQueue.invoke(controller, selected.sources[selected.index].media)
             }
             prepare.invoke(controller)
         }
+        seekAndPlay(controller, position)
+    }
+
+    private fun seekAndPlay(controller: Any, position: Long) {
         // The host queues this seek and applies it when the new source is ready.
         seek.invoke(controller, position)
         play.invoke(controller)

@@ -32,12 +32,14 @@ internal class ProbeWindow(
     private val mountSongs: () -> Unit,
     private val visibility: () -> StateFlow<SongVisibilityRecords>?,
     private val restoreHiddenSongs: (Set<String>?) -> Unit,
+    private val cleanup: suspend (CueCleanup?) -> CueCleanup,
     private val refreshAlbum: (List<String>) -> Unit,
     private val currentTrack: @Composable () -> CueTrack?,
     private val showCueSongs: () -> Boolean,
     private val canReadLibrary: () -> Boolean,
     private val active: () -> Boolean,
-    private val refreshVisibility: () -> Unit = {}
+    private val refreshVisibility: () -> Unit = {},
+    private val recoverAlbum: (AlbumRecovery) -> Unit
 ) : JFrame("CUE 分轨 · CUE for Salt Player") {
     private var report by mutableStateOf("")
     private var apiReport by mutableStateOf<String?>(null)
@@ -126,6 +128,8 @@ internal class ProbeWindow(
                         },
                         visibility = visibility()?.collectAsState()?.value ?: SongVisibilityRecords(),
                         onRestoreHiddenSongs = restoreHiddenSongs,
+                        onCleanup = cleanup,
+                        onRecoverAlbum = ::recoverManagedAlbum,
                         onSeek = { seekSelected(playing) }
                     )
                 }
@@ -165,6 +169,18 @@ internal class ProbeWindow(
         showingDiagnostics = false
         apiReport = null
         discoverAlbum(ids)
+    }
+
+    private fun recoverManagedAlbum(plan: AlbumRecovery) {
+        if (plan.ids != albumIds || worker != null || !active() || !canReadLibrary()) return
+        status = "正在核对本专辑的音频和分轨…"
+        runTask({
+            val latest = LibraryProbe.inspectAlbum(plan.ids, active)
+            val removed = visibility()?.value?.removedFromLibrary.orEmpty()
+            check(latest.albumRecovery(plan.ids, removed) == plan) { "专辑或移除记录已变化，请重新识别" }
+            check(active() && !Thread.currentThread().isInterrupted) { "恢复已取消" }
+            recoverAlbum(plan)
+        }) { refreshAlbum(plan.ids) }
     }
 
     private fun refreshManagedAlbum() {
@@ -224,7 +240,7 @@ internal class ProbeWindow(
     private fun visibilityReport(): String {
         val records = visibility()?.value ?: return "恢复记录：尚未加载"
         val keys = result?.sheet?.tracks.orEmpty().mapTo(mutableSetOf(), SongVisibility::key)
-        return "恢复记录（当前列表多选／累加同步）\n" +
+        return "恢复记录（记录总数／当前窗口匹配数）\n" +
             "已隐藏 ${records.hiddenInSongs.size} · 当前 CUE 匹配 ${keys.count { it in records.hiddenInSongs }}\n" +
             "已移除 ${records.removedFromLibrary.size} · 当前 CUE 匹配 ${keys.count { it in records.removedFromLibrary }}"
     }

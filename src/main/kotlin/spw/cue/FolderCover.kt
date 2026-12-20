@@ -20,6 +20,49 @@ internal object FolderCover {
 
     val shared = DecodedCache()
 
+    // Bound directory hints separately from pixel data. Retain only complete, stable scans.
+    internal class DirectoryHints(private val now: () -> Long = System::nanoTime) {
+        private data class Stamp(val modified: FileTime, val key: Any?)
+        private class Hint(val stamp: Stamp, val created: Long, val files: List<Path>)
+        private val hints = LinkedHashMap<Path, Hint>(16, 0.75f, true)
+        private var generation = 0L
+
+        private fun stamp(path: Path): Stamp? = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java).takeIf { it.isDirectory }
+                ?.let { Stamp(it.lastModifiedTime(), it.fileKey()) }
+        } catch (_: IOException) { null } catch (_: SecurityException) { null }
+
+        fun invalidate(directory: Path? = null, album: Path? = null) = synchronized(hints) {
+            generation++
+            if (directory == null) hints.clear() else {
+                hints.remove(directory)
+                if (album != null) hints.remove(album)
+            }
+        }
+
+        fun lookup(directory: Path): List<Path>? {
+            val hint = synchronized(hints) { hints[directory] } ?: return null
+            if (now() - hint.created < 750_000_000L && hint.stamp == stamp(directory)) return hint.files
+            synchronized(hints) { hints.remove(directory, hint) }
+            return null
+        }
+
+        fun scan(directory: Path, list: () -> List<Path>): List<Path> {
+            val version = synchronized(hints) { generation }
+            val time = now()
+            val before = stamp(directory)
+            val files = list()
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            if (before != null && files.size <= 32 && before == stamp(directory)) synchronized(hints) {
+                if (version == generation) {
+                    hints[directory] = Hint(before, time, files)
+                    if (hints.size > 512) hints.remove(hints.keys.first())
+                }
+            }
+            return files
+        }
+    }
+
     // Only external files have a reliable stamp. Never retain a native bitmap or a library response.
     class DecodedCache(private val decodeFile: (Path, Int) -> BufferedImage? = ::readFile) {
         private data class Stamp(val size: Long, val modified: FileTime, val created: FileTime, val fileKey: Any?)
@@ -36,6 +79,7 @@ internal object FolderCover {
         private class Slot(val stamp: Stamp) {
             val result = CompletableFuture<Entry?>()
         }
+        val directories = DirectoryHints()
         private val images = LinkedHashMap<Pair<Path, Int>, Slot>(8, 0.75f, true)
 
         fun pixels(image: BufferedImage): PlaybackCoverPixels {
@@ -45,11 +89,15 @@ internal object FolderCover {
             return entry?.playbackPixels ?: PlaybackCoverPixels.prepare(image)
         }
 
-        fun clear() = synchronized(images) { images.clear() }
+        fun clear() {
+            directories.invalidate()
+            synchronized(images) { images.clear() }
+        }
 
         fun invalidateSong(audio: Path) {
             val directory = audio.parent ?: return
             val album = discAlbumDirectory(directory)
+            directories.invalidate(directory, album)
             synchronized(images) {
                 images.keys.removeAll { (path, _) -> path.parent == directory || path.parent == album }
             }
@@ -129,17 +177,23 @@ internal object FolderCover {
     }
 
     private fun loadDirectory(directory: Path, maxSize: Int, cache: DecodedCache? = null): BufferedImage? {
+        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+        val hints = (cache ?: shared).directories
+        hints.lookup(directory)?.let { paths ->
+            return paths.firstNotNullOfOrNull { loadCandidate(it, maxSize, cache) }
+        }
+        // Keep the direct path for common names. A fallback scan also records exact names
+        // that failed to decode, so repairs are retried without waiting for the hint to expire.
         for (name in names) loadCandidate(directory.resolve(name), maxSize, cache)?.let { return it }
-        // Windows normally resolves case variants without a directory scan.
-        // The second pass is for case-sensitive mounts and local filesystems.
         val variants = try {
-            Files.newDirectoryStream(directory).use { entries ->
-                entries.asSequence().filter { path ->
-                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                    val name = path.fileName.toString()
-                    name !in names && name.lowercase() in names
-                }.sortedWith(compareBy({ names.indexOf(it.fileName.toString().lowercase()) },
-                    { it.fileName.toString() })).toList()
+            hints.scan(directory) {
+                Files.newDirectoryStream(directory).use { entries ->
+                    entries.asSequence().filter { path ->
+                        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                        path.fileName.toString().lowercase() in names
+                    }.sortedWith(compareBy({ it.fileName.toString() !in names },
+                        { names.indexOf(it.fileName.toString().lowercase()) }, { it.fileName.toString() })).toList()
+                }
             }
         } catch (_: IOException) {
             return null
@@ -148,7 +202,9 @@ internal object FolderCover {
         } catch (_: SecurityException) {
             return null
         }
-        return variants.firstNotNullOfOrNull { loadCandidate(it, maxSize, cache) }
+        return variants.firstNotNullOfOrNull {
+            if (it.fileName.toString() in names) null else loadCandidate(it, maxSize, cache)
+        }
     }
 
     private fun loadCandidate(path: Path, maxSize: Int, cache: DecodedCache?): BufferedImage? = try {

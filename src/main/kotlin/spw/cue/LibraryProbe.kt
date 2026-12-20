@@ -20,6 +20,9 @@ internal data class ProbeResult(
 )
 
 internal data class AlbumCue(val tracks: List<CueTrack>, val durationMs: Long) {
+    // The same album snapshot feeds the header, rows and queue. Cache identities only,
+    // never the removal decision: an explicit import can restore a still-open album.
+    val removalKeys by lazy { tracks.map(SongVisibility::key) }
     val trackDurationLabels = tracks.map { track ->
         val sourceEnd = durationMs.takeIf { it > 0 } ?: track.endMs ?: 0L
         val window = CuePlaybackWindow.from(track, sourceEnd)

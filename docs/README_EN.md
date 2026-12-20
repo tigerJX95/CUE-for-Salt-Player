@@ -4,16 +4,14 @@
 
 A desktop Salt Player plugin for external CUE sheets and CUE data embedded in FLAC files. Browse, search, and play individual tracks in Album Details and Songs.
 
-**Current version v1.3.0 · 2026-12-19**
+**Current version v1.4.0 · 2026-12-20**
 
-- **Browsing and skipping in large libraries.** Fixed an issue that could limit shuffle or list loop to one album when Songs mixed standalone FLAC files and CUE tracks. Switching modes keeps the current position in the song list. Skipping reuses resolved paths when the queue items and their order are unchanged.
-- **Playing and selecting CUE tracks.** Clicking or Shift-clicking a track uses its position in the current list to reduce lookups. When you scroll after selecting all songs, rows share a single check for context menu availability. Right-clicking checks the current selection again before opening the menu.
-- **Playback bar artwork.** Salt Player’s own artwork takes priority when switching between regular songs and CUE tracks. The plugin can scale large external and embedded JPEGs during decoding. When you skip tracks, it stops reading the previous cover. Songs, Album Details and the playback bar share decoded folder artwork and combine simultaneous requests for the same file.
-- **Track manager.** Long lists preload nearby rows as you scroll. Click the circles to select tracks, use × to clear a search, or choose Locate playback to reset filters and jump to the current track.
-- **Controls and colors.** Album actions, the Songs locator and the playback time preview use Salt Player’s SaltUI components. Text contrast adapts to row backgrounds in light and dark themes.
-- **Embedded FLAC tracks.** Songs and the shuffle queue can reuse track lists from unchanged FLAC files when rebuilding the library or queue. This works for both text and binary CUESHEET data. Scans skip large lyrics and image payloads unrelated to track discovery.
-- **Shared CUE sheets.** When the album folder contains bonus audio as well as disc folders, a single scan can reuse the same CUE sheet for both. A matching sheet next to the audio still takes priority.
-- **External lyrics.** The plugin now looks for local CUE sheets and per-track lyrics in one pass. Lines with only a line timestamp skip word-level processing. See [Where to put CUE and LRC files](#where-to-put-cue-and-lrc-files) for single-disc and two-disc examples.
+- **Empty albums.** Opening Album Details automatically checks and recovers playable tracks when older removal records have left the whole album empty.
+- **Removal and recovery.** Removing the last CUE track from an audio file includes the full-length entry in the confirmation. Songs, Album Details and playback queues skip removed content. Use “检查残留整轨” to review leftover entries before removing them from the library. [#41](https://github.com/tigerJX95/CUE-for-Salt-Player/issues/41)
+- **Shuffle.** Reimport an audio file to bring its tracks back into the current shuffle session. Previous retraces songs played since the reimport, then draws from the current list.
+- **Selection and context menus.** Valid selections survive list refreshes. Select regular songs and CUE tracks together and confirm removal once through Salt Player’s **Remove from music library** command.
+- **Large libraries.** Repeated clicks in the same list can reuse the prepared queue. Songs and shuffle allocate index space according to the mix of regular songs and CUE tracks.
+- **Diagnostics.** Press **Ctrl+Alt+U** and open Diagnostics to copy selection and shuffle events, a recognition summary or the native interface report. See [How to view, copy and submit diagnostic reports](#how-to-view-copy-and-submit-diagnostic-reports).
 
 [Version history](CHANGELOG_EN.md)
 
@@ -50,7 +48,7 @@ After editing a title, artist, track count, timestamp, or album cover, choose **
 
 ### Shuffle and playback scope
 
-In Songs, shuffle gives each regular song and each visible CUE track one slot. A full-length file with visible tracks gets no extra slot. Next skips the current song when another candidate is available. Previous can return to a song in the shuffle history. Removed CUE tracks are excluded.
+In Songs, shuffle gives each regular song and each visible CUE track one slot. A full-length file with visible tracks gets no extra slot. Next skips the current song when another candidate is available. Previous first retraces actual playback history. Reimporting removed CUE tracks starts a new history at the current song without seeking. Once history runs out, Previous draws from the current playable list without pushing the song you just left back into history. Removed CUE tracks are excluded.
 
 For example, an album with 20 standalone FLAC files and another with 10 visible CUE tracks give shuffle 30 candidates. Playback can move between the albums in either direction. Salt Player’s native queue still shows audio files.
 
@@ -68,16 +66,31 @@ Restore current results (N) restores hidden tracks in this window’s current fi
 
 Playback accent and checkboxes are independent. Locate playback clears filters and scrolls to the playing segment. Multi-audio results are grouped in source order, which may differ from disc-number tags. Double-click a library-matched track to play it. The button shows Jump to track start for a track in the current file and Play track for another matched file. Playback is disabled when the selected row is filtered out.
 
+### How to recover an album with disc headings and zero songs
+
+Open Album Details. If older removal records exclude every CUE track, the plugin checks each disc against the library and re-reads the CUE sheets. When every source is still available and every track has a valid playback range, the plugin restores the tracks and shows the count. Previously restored albums need no further action.
+
+Only opening that album triggers automatic recovery. Partial removals, separate hiding preferences and new removals remain in effect. Steam and Microsoft Store handle recovery independently. Older records do not identify intent. A deliberately removed album whose audio stayed in the library may also reappear once. Remove it again in Songs to retain that choice.
+
+If “管理分轨 · 可恢复” is still visible, open it, check the counts and choose “恢复本专辑分轨”, then “确认恢复”. Manual recovery works per audio file, including when only some discs in the album have lost all their tracks.
+
+“重新识别 CUE” rescans the files. “检查残留整轨” removes leftover entries from the library. If the audio has left the library, import it again. If the audio is present but no recovery prompt appears, check Recognition Diagnostics (“识别诊断”) and copy the summary as described below.
+
 ### Remove, hide, and restore CUE tracks
 
-Select one or more CUE tracks in Songs and right-click one of them to access CUE track actions. The number in parentheses is the number of CUE tracks the action will affect. If no CUE tracks are selected, the action applies to the track you right-clicked and the menu shows “（1）”.
+In Songs, right-click an unchecked CUE track to act on that track alone without changing existing checks. Right-click a checked row to act on the selection. A CUE-only selection uses Salt Player’s **Remove from music library** action and the plugin’s **Hide selected CUE tracks from Songs**. Mixed selections retain other native song actions and have one removal command. The confirmation lists separate counts for library entries and CUE tracks. Cancel leaves both unchanged. Explicitly selecting a full-length entry removes it too. The fallback menu handles CUE tracks only.
 
-- **Remove selected CUE tracks from the library (N)** (“从曲库移除所选分轨（N）”). Removes the tracks from Songs, Songs search results, and Album Details.
-- **Hide selected CUE tracks from Songs (N)** (“从歌曲页隐藏所选分轨（N）”). Hides the tracks from Songs and its search results. They remain visible and playable in Album Details.
+- **Last track.** Removing some tracks keeps their source in the library. Removing the last one adds the full-length entry to the confirmation. Each file is evaluated separately, even on shared sheets. Hiding and searching do not count as removals. Salt Player’s playlist protection still applies. Audio and CUE files stay on disk.
+- **Shuffle.** Starting shuffle again from Songs immediately after confirmation skips removed tracks. A source with no remaining tracks cannot re-enter shuffle as a regular song.
+- **Full-length rows.** As long as the sheet still matches, toggling original-track visibility after removing all segments keeps that file out of Songs and Album Details. Starting a CUE track on another disc also excludes the removed file from the album queue. Hiding tracks in Songs alone never removes the source.
+- **Older entries.** Open Songs, wait for CUE tracks to appear, press **Ctrl+Alt+U**, then open Diagnostics (诊断 or 识别诊断) and choose 检查残留整轨. Review the library-wide path list before confirming. The plugin reads the relevant sheets again and stops if the selection changed. Cancel leaves the library untouched.
+- **Reimport.** Drag the full-length audio back into Salt Player. A successful explicit import restores matching tracks for that file and preserves separate hidden settings. Background scans preserve removals. When moving an album, move the external sheet too and keep its FILE references valid.
+
+**Hide or remove?** Hiding a track removes it from Songs and its search results. It remains available in Album Details. Removing a track from the library also removes it from Album Details.
 
 **Range selection.** Click a song, then hold Shift and click another. The selection includes both endpoints and all songs between them in the displayed order, including CUE tracks across groups. Shift-clicking a CUE track does not start playback.
 
-**Select all and mixed selection.** Ctrl+A selects all visible songs and CUE tracks, including when the full-length rows are hidden. Right-click any selected row in a mixed selection to open the native menu. After confirmation, **Remove from music library** also removes the selected CUE tracks. The two CUE menu actions apply only to CUE tracks. Selections containing only CUE tracks use the same SaltUI popup component with the applicable CUE actions.
+**Select all and mixed selection.** Press Ctrl+A to select all visible songs and CUE tracks. In the native menu, **Remove from music library** applies to the entire selection. **Hide selected CUE tracks from Songs** affects only the CUE tracks.
 
 If the host menu hook is unavailable, use the two menus separately. Right-click a CUE track to open its menu. To remove regular songs, select only those songs and use Salt Player's **Remove from music library** (“从音乐库中移除”). Library items include standalone tracks and full-length audio entries.
 
@@ -208,11 +221,11 @@ Album Details and the playback views can also use the shared cover in the album 
 
 ## Compatibility
 
-CUE v1.3.0 requires Salt Player 1.20.0.
+CUE v1.4.0 requires Salt Player 1.20.0.
 
 Windows Microsoft Store and Linux Steam installations also require Salt Player 1.20.0 from their respective channels.
 
-| Platform | Distribution channel | Salt Player version | v1.3.0 verification |
+| Platform | Distribution channel | Salt Player version | v1.4.0 verification |
 | --- | --- | --- | --- |
 | Windows | Steam | 1.20.0 | Host archive checks passed |
 
@@ -223,6 +236,24 @@ Windows Microsoft Store and Linux Steam installations also require Salt Player 1
 - If tracks are missing in Album Details, open Manage Tracks → Recognition Diagnostics (“管理分轨 → 识别诊断”) to see which files matched and which tracks can be displayed. The `FILE` line in an external CUE sheet should point to the full-length audio file in the library. The CUE window also offers a native interface report.
 - The native UI integrates through Workshop. Some integration points may need to be updated after a Salt Player upgrade.
 
+## How to view, copy and submit diagnostic reports
+
+Keep the player open after reproducing the problem. Press **Ctrl+Alt+U** to open the CUE window, then choose Diagnostics (诊断) at the top right. In Manage Tracks (管理分轨) the same button is called Recognition Diagnostics (识别诊断). Pick the report that fits the problem.
+
+| Problem | Where to view and copy the report |
+| --- | --- |
+| Lost selections, shuffle or track changes | Click “复制多选与随机记录” immediately and paste the events into a text editor to read them. The report shows the last 60 events and the latest event of each key type if it fell outside that window. Restarting the player or reloading the plugin clears them. |
+| Missing tracks, wrong track count or start times | Open the affected album and choose 管理分轨 → 识别诊断. Review the results for each file. Once the summary appears, click “复制诊断摘要”. |
+| Songs, playback bar or plugin integration | Open “原生接口报告”. For Songs issues, click “开始歌曲页诊断”, reproduce the problem in Songs, return to the report, then choose “刷新报告” → “复制原生接口报告”. |
+
+**Read the shuffle report.** “历史回退” goes back through playback history. “随机抽取” draws from the current candidates. For automatic transitions, include the lines marked “普通文件结束” (ordinary file end), “分轨文件结束” (end of the CUE audio file) or “分轨边界” (segment boundary). If control returned to Salt Player (“交还宿主”), mention which track actually played next.
+
+**Save a log file.** When “已复制” appears, press **Ctrl+V** in Notepad or another text editor and save the text as `CUE-diagnostics.txt` in UTF-8. Paste each report before copying another. If an older version lacks the button, select the relevant text and press **Ctrl+C**, or take a screenshot of the affected area.
+
+**Check privacy before sharing.** Remove usernames, local paths, private file names and personal details from text and screenshots. Keep the plugin and player versions, OS, distribution channel and event order. Audio files are unnecessary.
+
+**Submit on GitHub.** Open the [bug report form](https://github.com/tigerJX95/CUE-for-Salt-Player/issues/new?template=问题反馈-bug-report.yml). Describe the steps, actual behavior and expected result. Paste the reviewed text or drag the `.txt` file into “Screenshots, Logs, or Additional Context”. If an issue already exists, add a comment there. For shuffle problems, specify Previous, Next or natural end and how often the problem occurs.
+
 ## Build from source
 
 Use **JDK 25**. The Gradle Wrapper uses **Gradle 9.8.0**. Run the appropriate command from the project root.
@@ -232,7 +263,7 @@ Use **JDK 25**. The Gradle Wrapper uses **Gradle 9.8.0**. Run the appropriate co
 | Windows | `build.cmd` |
 | Linux | `bash gradlew clean test plugin` |
 
-The build writes `build/libs/CUE_for_Salt_Player_v1.3.0.spmod`.
+The release package is written to `build/libs/CUE_for_Salt_Player_v1.4.0.spmod`.
 
 Licensed under the [MIT License](../LICENSE).
 

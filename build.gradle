@@ -5,10 +5,14 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose' version '2.4.20'
 }
 
-def releasedVersion = '1.3.0'
+def releasedVersion = '1.4.0'
+def developmentVersion = '1.4.0'
 def previewVersion = providers.gradleProperty('previewVersion').orNull
-if (previewVersion != null && previewVersion.split('-', 2)[0] != releasedVersion) {
-    throw new GradleException("previewVersion must target ${releasedVersion}, got ${previewVersion}")
+if (previewVersion == null && developmentVersion != releasedVersion) {
+    throw new GradleException("Set previewVersion until the release metadata targets ${developmentVersion}")
+}
+if (previewVersion != null && !(previewVersion ==~ (java.util.regex.Pattern.quote(developmentVersion) + /(?:pre[1-9][0-9]*|-(?:test[.][0-9]+|RC[0-9]+))/))) {
+    throw new GradleException("Use a numbered pre, test or RC build. previewVersion must target ${developmentVersion}, got ${previewVersion}")
 }
 version = previewVersion ?: releasedVersion
 
@@ -37,7 +41,7 @@ dependencies {
     testImplementation saltUi
     testImplementation "org.jetbrains.compose.foundation:foundation-desktop:${composeVersion}"
     testImplementation "androidx.compose.runtime:runtime-desktop:${composeVersion}"
-    testRuntimeOnly 'org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2'
+    testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2'
     testImplementation workshopApi
     testImplementation pf4j
     testImplementation kotlinStdlib
@@ -106,6 +110,18 @@ def playbackGate = { String name, String label, List<String> cases ->
 }
 
 def albumScope = playbackGate('songsAlbumScopeGate', 'Songs must not inherit an album loop', [
+    'RetainedPlaybackTest.loopStartAndBothDirectionsSkipAnExhaustedImage',
+    'RetainedPlaybackTest.filteredWholeRowUsesPhysicalSiblingsDuringPendingWritesAndRollback',
+    'RetainedPlaybackTest.modeChangeAndNaturalEndCannotReviveARemovedDisc',
+    'RetainedPlaybackTest.openBookletRejectsRemovedClicksAndRepairsQueueWithoutLosingOrdinarySongs',
+    'AlbumRemovalTest.lastRemovalDoesNotRevealOriginalOnRefreshOrRestart',
+    'AlbumRemovalTest.mixedAlbumQueueDropsOnlyTheExhaustedPhysicalFile',
+    'CueAlbumSequenceTest.retainedAlbumSkipsRemovedDiscsButNeverSkipsAnOrdinarySong',
+    'PreparedPlaybackTest.repeatUsesOneConversionAndNewViewsNeverBorrowOldPositions',
+    'PreparedPlaybackTest.aliasesAndUnresolvedPathsRetainFirstOccurrenceAndLogicalClick',
+    'PreparedPlaybackTest.failedConversionCannotPublishPartialQueueAndConcurrentReadersShareOneBuild',
+    'PreparedPlaybackTest.mutableHostModelsMustNotUseTheFastPath',
+    'LargeLibraryTest.duplicateSourcesAndReorderedWholeRowsKeepFirstVisibleCredit',
     'SongsAlbumScopeTest.listLoopTraversesBothAlbumsAtNaturalEndsAndManualSkips',
     'SongsAlbumScopeTest.shuffleLeavesTheOldAlbumAndCircleContinuesAtTheNewSong',
     'CueSongOrderTest.multiDiscSubsetOrDifferentSourceOrderMustNotStandInForSongs',
@@ -114,6 +130,39 @@ def albumScope = playbackGate('songsAlbumScopeGate', 'Songs must not inherit an 
     'CueAlbumSequenceTest.nativeEndTakesTheNextAlbumDiscAndOnlyListLoopReturnsToItsFirstTrack'
 ])
 def shuffleCoverage = playbackGate('songsShuffleCoverageGate', 'Songs shuffle must reach regular and CUE tracks (#26)', [
+    'PreparedPlaybackTest.aliasesAtEachPositionPreserveEverySubsequentClick',
+    'LargeLibraryTest.skewedSongListsPreserveAllRanksEvenWithNoRowsOfOneKind',
+    'LargeLibraryTest.sharedPathRunsKeepEverySegmentAndAllowSeparatedEqualPaths',
+    'ReimportShuffleTest.ordinaryFileEndAfterReimportCanReachEveryRestoredCueAndReturnOnce',
+    'ReimportShuffleTest.contiguousSegmentEndDoesNotResubmitAndFinalFileEndStillAdvances',
+    'ReimportShuffleTest.segmentJumpAndManualNextHaveDistinctReportsWithoutFileOrTitle',
+    'ReimportShuffleTest.longSessionKeepsOneMilestonePerKindInTimeOrderWithoutDuplicates',
+    'ReimportShuffleTest.previousAfterThreeReducedSkipsCanDrawEveryRestoredCue',
+    'ReimportShuffleTest.repeatedPreviousNeverBouncesAndForwardMovementStillRetraces',
+    'ReimportShuffleTest.nativePreviousConsumesHistoryWithoutAddingItsDeparture',
+    'ReimportShuffleTest.delayedNativeSourceAfterReimportRepairsBothManualAndNaturalEnd',
+    'ReimportShuffleTest.delayedRepairRejectsStalePathsSubsetsDuplicatesAndNewSelection',
+    'ReimportShuffleTest.repairRemainsUntilTheHostAcknowledgesEverySource',
+    'ReimportShuffleTest.partialQueueAndRepeatedNotificationsCannotConsumeTheRecovery',
+    'ReimportShuffleTest.queueMonitorDoesNotUndoAnInFlightSwitchOrClaimAnotherPlaylist',
+    'ReimportShuffleTest.twoOrdinarySongsRegainEverySegmentWithoutRestartingPlayback',
+    'ReimportShuffleTest.previousFollowsIdentityAfterReorderAndRetainsCurrentCueOffset',
+    'ReimportShuffleTest.staleReimportCannotReplaceOtherScopesOrMissingCurrentRow',
+    'ReimportShuffleTest.hiddenTrackAndWholeImageDoNotBecomeShuffleCandidatesAfterReimport',
+    'ReimportShuffleTest.nativePairCanRecoverWithoutANewClickButDifferentQueuesStayUntouched',
+    'ReimportShuffleTest.continueRandomAcrossRemovalAndReimportWithoutAnyPlaybackRestart',
+    'RemovedShuffleTest.toolbarRestartCannotSelectAnImageAfterItsLastSegmentDisappears',
+    'RemovedShuffleTest.immediateRandomAndRestartUseTheSameExclusionsEvenBeforeDiskWrite',
+    'RemovedShuffleTest.cancelledOrFailedRemovalOnlyReleasesItsOwnReservation',
+    'RemovedShuffleTest.lastSegmentUsesAllPhysicalSiblingsAndIgnoresHiddenAndSearchState',
+    'RemovedShuffleTest.cleanupRechecksTheExactPreviewAndSubmitsEachImageOnce',
+    'RemovedShuffleTest.movedAlbumWithRelativeCueCanBeReadWithoutInheritingOldRemoval',
+    'RemovedShuffleTest.sharedCueClosesOnlyTheFinishedFileAndNeverDuplicatesCheckedImages',
+    'PreparedPlaybackTest.positionsPreserveNullKeysAndCollisionsEvenWhenEveryKeyHitsOneBucket',
+    'LargeLibraryTest.filteredRanksMatchEverySubsetIncludingEmptyAndAdjacentBlocks',
+    'LargeLibraryTest.hundredThousandRowsDoNotRescanForClicksOrRepeatedDraws',
+    'LargeLibraryTest.equalSizeRemovalSwapAndRestoreInvalidateBothPools',
+    'LargeLibraryTest.repeatedFileAndItsSegmentsSkipAllMatchesInOriginalOrder',
     'SongsShuffleCoverageTest.ordinaryStartReachesEveryVisibleSegment',
     'SongsShuffleCoverageTest.cueStartReachesEveryOrdinaryFile',
     'CueSongOrderTest.everyIndependentFlacAndCueIsReachableFromEitherSideWithoutDoubleCountingTheImage',
@@ -153,4 +202,14 @@ tasks.register('releasePlugin') {
     group = 'build'
     description = 'Build a release package only after unit and real-host regression gates pass'
     dependsOn tasks.named('hostRegressionGate'), tasks.named('plugin')
+}
+
+// Opt-in timing measurements. The normal checks assert behavior without wall-clock thresholds.
+tasks.register('largeLibraryBench', JavaExec) {
+    group = 'verification'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'spw.cue.LargeLibraryBench'
+    maxHeapSize = '1536m'
+    systemProperty 'java.awt.headless', 'true'
 }

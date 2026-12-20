@@ -78,6 +78,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
             WorkshopApi.ui.toast("此版本需要椒盐播放器 $SUPPORTED_SPW_VERSION", WorkshopApi.Ui.ToastType.Warning)
             return
         }
+        CueSessionTrace.clear()
         val session = Session()
         activeSession = session
         PlaybackProbe.cueLyrics = { media, before ->
@@ -198,7 +199,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
 
     private fun registerMiniPlayer(session: Session) {
         miniPlayerStatus = try {
-            miniPlayerCue = NativeMiniPlayerCue(session.playbackLookup, { activeSession === session }, { songVisibility?.recovery?.value?.removedFromLibrary.orEmpty() }) { status ->
+            miniPlayerCue = NativeMiniPlayerCue(session.playbackLookup, { activeSession === session }, { songVisibility?.playbackExclusions().orEmpty() }) { status ->
                 if (activeSession === session) miniPlayerStatus = status
             }
             miniPlayerStatus
@@ -270,7 +271,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
                 for (helper in session.configChanges) {
                     val visibility = if (initial) try {
                         runInterruptible {
-                            SongVisibility(helper.getConfigPath().toAbsolutePath().resolveSibling("song-visibility.txt"))
+                            SongVisibility(helper.getConfigPath().toAbsolutePath().resolveSibling("song-visibility.txt"), pluginContext.spwChannel)
                         }
                     } catch (error: CancellationException) {
                         throw error
@@ -378,6 +379,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
                         trackIds = { groups -> target.trackGroupsIn(groups).map { disc -> disc.map { it.id } } },
                         refresh = session.albumRefresh,
                         artwork = { content.artwork },
+                        onAlbumRead = { ids, sources -> recoverLegacyAlbum(session, ids, sources) },
                         report = { if (activeSession === session) albumCoverStatus = it },
                         reportStatistics = { if (activeSession === session) albumStatisticsStatus = it }
                     ).also { albumCoverStatus = "已注册，等待专辑页绘制" }
@@ -519,6 +521,23 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
         }
     }
 
+    // Only the actual album detail load may migrate a legacy blank album. Never do
+    // this for a filtered Songs result, thumbnail request, queue, or background scan.
+    private fun recoverLegacyAlbum(session: Session, ids: List<String>, sources: List<AlbumCueSource>) {
+        val store = songVisibility ?: return
+        val active = { activeSession === session && !Thread.currentThread().isInterrupted }
+        if (!active() || store.recovery.value.removedFromLibrary.isEmpty() || !canReadLibrary()) return
+        val plan = store.legacyAlbumRecovery(ids, sources, active) ?: return
+        if (!active() || store !== songVisibility) return
+        val page = songPage
+        if (page == null) store.recoverAlbum(plan, automatic = true)
+        else page.recoverAlbum(plan, automatic = true)
+        dispatch(session) {
+            refreshAlbum(session, ids)
+            WorkshopApi.ui.toast("已恢复本专辑 ${plan.keys.size} 条被旧记录过滤的分轨", WorkshopApi.Ui.ToastType.Success)
+        }
+    }
+
     private fun refreshAlbum(session: Session, ids: List<String>) {
         if (activeSession !== session || ids.isEmpty()) return
         FolderCover.shared.clear()
@@ -572,11 +591,21 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
             mountSongs = { mountSongs(session) },
             visibility = { songVisibility?.recovery },
             restoreHiddenSongs = { restoreSongs(session, it) },
+            cleanup = { previous ->
+                check(activeSession === session && canReadLibrary()) { "无法读取当前曲库" }
+                checkNotNull(songPage) { "请先启用歌曲页分轨并打开歌曲页" }.reviewCleanup(previous)
+            },
             refreshAlbum = { refreshAlbum(session, it) },
             currentTrack = { miniPlayerCue?.currentTrack() },
             showCueSongs = { showCueSongs.value },
             canReadLibrary = ::canReadLibrary,
             refreshVisibility = { songVisibility?.refresh() },
+            recoverAlbum = { plan ->
+                check(activeSession === session && canReadLibrary()) { "无法读取当前曲库" }
+                val page = songPage
+                if (page != null) page.recoverAlbum(plan)
+                else checkNotNull(songVisibility) { "尚未读取移除记录" }.recoverAlbum(plan)
+            },
             active = { activeSession === session }
         ).also {
             window = it

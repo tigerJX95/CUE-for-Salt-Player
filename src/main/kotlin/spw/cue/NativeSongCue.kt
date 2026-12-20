@@ -119,7 +119,8 @@ internal class NativeSongCue(
         val album: String,
         val artwork: SongArtwork,
         val fileDuration: Long,
-        val trackDuration: Long
+        val trackDuration: Long,
+        val removalSource: CueRemovalSource
     )
 
     private data class FilterInput(
@@ -162,6 +163,7 @@ internal class NativeSongCue(
         // The host's click callback retains this list, including the projection it actually rendered.
         val renderingGroups = RenderingGroups(this, nativeRows)
         val songOrder: CueSongOrder.Songs
+        private val hasUnsplitImages: Boolean
         val visibleCueTracks: Map<String, List<CueTrack>>
         val selectionEntries: Map<String, String>
         val cueKeys: Set<String>
@@ -181,16 +183,38 @@ internal class NativeSongCue(
                             locations.getOrPut(song.source.id, ::mutableListOf).add(LocateRow(song.key, song.track))
                         }
                         is RowPlan.Original -> if (row.artwork != null) {
+                            // Remains a CUE image even when the last segment disappeared from this view.
+                            tracks.getOrPut(row.sourceId, ::mutableListOf)
                             locations.getOrPut(row.sourceId, ::mutableListOf).add(LocateRow(row.sourceId, null))
                         }
                     }
                 }
             }
             songOrder = CueSongOrder.Songs(playbackRows, tracks.keys)
+            hasUnsplitImages = tracks.values.any { it.isEmpty() }
             visibleCueTracks = tracks
             selectionEntries = selection
             cueKeys = selection.keys
             locateRows = locations
+        }
+
+        private class FilteredQueue(val exclusions: Set<String>, val sources: List<AlbumHookTarget.Track>)
+        @Volatile private var filtered: FilteredQueue? = null
+
+        // A retained callback can outlive a removal. Keep the physical queue consistent
+        // with playable segments without rebuilding it on every subsequent click.
+        fun playbackScope(excluded: Set<String>): List<AlbumHookTarget.Track> {
+            if (excluded.isEmpty()) return playbackTracks
+            filtered?.takeIf { it.exclusions === excluded }?.let { return it.sources }
+            if (!hasUnsplitImages && !songOrder.affectedBy(excluded)) return playbackTracks
+            val allowed = hashSetOf<String>()
+            for (song in playbackRows) {
+                if (song.source.id in visibleCueTracks && !song.removed(excluded)) allowed.add(song.source.id)
+            }
+            val kept = playbackTracks.filter { it.id !in visibleCueTracks || it.id in allowed }
+            val scope = if (kept.size == playbackTracks.size) playbackTracks else SongPlaybackList(kept)
+            filtered = FilteredQueue(excluded, scope)
+            return scope
         }
 
         fun locateKey(id: String, playing: CueTrack?): String? =
@@ -206,7 +230,7 @@ internal class NativeSongCue(
     private class LocateLayout(val groups: SongGroups, val rows: SongLocateLayout)
 
     private var indexed: WeakReference<List<*>> = WeakReference(null)
-    private var indexedCues: Indexed? = null
+    @Volatile private var indexedCues: Indexed? = null
     private val parsedCues = CueDiscovery.ParsedCueCache()
     private data class ArtistIndex(val entities: List<*>, val revision: Long, val library: Indexed)
     @Volatile private var artistIndex: ArtistIndex? = null
@@ -233,14 +257,89 @@ internal class NativeSongCue(
     private val pendingRefresh = mutableSetOf<String>()
     private var publication: Publication? = null
     @Volatile private var bookletSongs: SongGroups? = null
+    private val songsOwner = Any()
+    private fun FilterInput.view(queryText: String = query) = CueSongOrder.View(songsOwner, sort, grouped, queryText)
+
+    // Protected by publishLock. An explicit drag can finish before or after the host updates its
+    // list. Wait for a committed projection containing the restored keys, not a timer or row count.
+    private val awaitingImport = hashSetOf<String>()
+    private var restoredRevision = -1L
+    private var rawRows = WeakReference<Any>(null)
+    private var rawOrder: SongGroups? = null
+    private var rawView: CueSongOrder.View? = null
+
+    private fun publishedSongs(groups: SongGroups) {
+        rawOrder = null
+        if (awaitingImport.isEmpty()) return
+        val restored = awaitingImport.filterTo(hashSetOf(), groups.songOrder::includes)
+        if (restored.isEmpty()) return
+        awaitingImport.removeAll(restored)
+        restoredRevision = groups.songOrder.revision
+        val play = playVisibleSong(groups)
+        val summary = "歌曲页 ${groups.playbackRows.size} 首 · 音源 ${groups.playbackTracks.size} 个"
+        // Reuse paths already resolved by the scanner, including SPW file addresses
+        // with unescaped spaces and brackets. Do not resolve filesystem paths on audio callbacks.
+        val paths = indexedCues?.catalogue?.all.orEmpty().associate { it.id to it.audio }
+        CueSongOrder.watchImport(groups.songOrder, restored, { active() && mount.value.enabled },
+            { track -> paths[track.id] }, play) { status ->
+            diagnostics.reimport = "$summary · $status"
+            CueSessionTrace.add(status)
+        }
+        val linked = CueSongOrder.reconnect(groups.songOrder, visibility?.playbackExclusions().orEmpty(), play, restored)
+        val status = when {
+            linked -> "已同步当前播放列表"
+            recoverRandomQueue(groups, restored, paths) -> "已接回原生随机队列"
+            else -> "已恢复歌曲页，未改动当前播放范围"
+        }
+        diagnostics.reimport = "$summary · $status"
+        CueSessionTrace.add("$summary · $status", CueSessionTrace.Mark.RESTORE)
+    }
+
+    private fun recoverRandomQueue(groups: SongGroups, restored: Set<String>, paths: Map<String, Path>): Boolean {
+        if (groups.songOrder.view?.query?.isBlank() != true || CueSongOrder.inSongs()) return false
+        return try {
+            val snapshot = target.playback.randomQueue() ?: return false
+            val now = LibraryProbe.current() ?: return false
+            val ids = snapshot.sources.mapTo(hashSetOf()) { it.id }
+            if (ids.size != snapshot.sources.size || ids.size >= groups.playbackTracks.size) return false
+            val item = snapshot.sources.singleOrNull { it.id == now.id } ?: return false
+            if (item.audio == null || item.audio != LibraryProbe.pathOf(now)) return false
+            val index = groups.songOrder.startIndex(now.id, null, emptySet()) ?: return false
+            if (paths[groups.playbackRows[index].source.id] != item.audio ||
+                snapshot.sources.any { it.audio == null || paths[it.id] != it.audio }) return false
+            CueSongOrder.recoverNativeShuffle(groups.songOrder, restored, ids, now.id, active, playVisibleSong(groups))
+        } catch (_: Exception) {
+            false
+        } catch (_: LinkageError) {
+            false
+        }
+    }
+
+    private fun playbackGroups(input: Any?): SongGroups? {
+        val displayed = songStartGroups(groupsForDrawing(input))
+        if (input == null || displayed?.artistPage == true) return displayed
+        return synchronized(publishLock) {
+            val raw = input === rawRows.get()
+            val prior = displayed ?: rawOrder?.takeIf { raw }
+            val view = prior?.songOrder?.view ?: rawView?.takeIf { raw } ?: return@synchronized prior
+            val latest = publication?.takeIf { it.flow.value === it.value && it.flow === pageState.value }
+                ?.let { songStartGroups(target.groupEntities(it.value)) }
+            // A retained toolbar can still hold the two ordinary rows after the new list is visible.
+            if (latest != null && latest.songOrder.view == view && restoredRevision >= 0 &&
+                latest.songOrder.revision == restoredRevision &&
+                (prior == null || prior.songOrder.revision < restoredRevision)) latest else prior
+        }
+    }
 
     fun bookletLibraryIds(): List<String>? = bookletSongs?.takeIf { active() && mount.value.enabled }
-        ?.playbackTracks?.map { it.id }
+        ?.playbackScope(visibility?.playbackExclusions().orEmpty())?.map { it.id }
 
     fun resumeBookletLibrary(id: String, frame: Long?) {
         val songs = bookletSongs?.takeIf { active() && mount.value.enabled } ?: return
         val index = CueBookletLink.indexOf(songs.playbackRows, id, frame)
-        if (index >= 0) CueSongOrder.resumeSongs(songs.songOrder, index, active, playVisibleSong(songs))
+        if (index >= 0 && !songs.playbackRows[index].removed(visibility?.playbackExclusions().orEmpty())) {
+            CueSongOrder.resumeSongs(songs.songOrder, index, active, playVisibleSong(songs))
+        }
     }
 
     private val failedProjection = mutableStateOf<FilterInput?>(null)
@@ -266,8 +365,51 @@ internal class NativeSongCue(
         }
     }
 
+    @Volatile private var importReady = false
+
+    // Review only actual physical rows in the Songs catalogue, never the filtered result.
+    // A cached split alone cannot authorize removal after a CUE was edited or moved.
+    private fun exhaustedSources(): Map<Path, CueRemovalSource> {
+        val library = checkNotNull(indexedCues) { "请先打开歌曲页并等待分轨显示" }
+        val removed = visibility?.recovery?.value?.removedFromLibrary.orEmpty()
+        val candidates = linkedMapOf<Path, CueRemovalSource>()
+        val duplicates = hashSetOf<Path>()
+        for ((_, rows) in library.sources) {
+            val song = rows.first().song
+            val path = song.track.audio
+            if (song.removalSource.exhausted(removed) && candidates.put(path, song.removalSource) != null)
+                duplicates.add(path)
+        }
+        candidates.keys.removeAll(duplicates)
+        if (candidates.isEmpty()) return emptyMap()
+        val fresh = CueDiscovery.findAll(candidates.keys, active = active)
+        return candidates.filter { (path, source) ->
+            Files.isRegularFile(path) && Files.isReadable(path) &&
+                fresh[path]?.sheet?.tracks?.filter { it.audio == path }?.map(SongVisibility::key) == source.keys
+        }
+    }
+
+    suspend fun reviewCleanup(previous: CueCleanup? = null): CueCleanup {
+        val menu = checkNotNull(target.selection?.songMenu?.takeIf { importReady && selectionReady }) {
+            "椒盐移除或重新导入接口不可用，未修改曲库"
+        }
+        val input = checkNotNull(latestInput.value) { "请先打开歌曲页并等待分轨显示" }
+        val revision = refreshRevision.value
+        val removed = visibility?.recovery?.value?.removedFromLibrary
+        val index = indexedCues
+        val review = withContext(Dispatchers.IO) { CueCleanup(exhaustedSources()) }
+        check(active() && mount.value.enabled && importReady && target.selection.songMenu === menu &&
+            input === latestInput.value && indexed.get() === input.entities && index === indexedCues &&
+            revision == refreshRevision.value && removed === visibility?.recovery?.value?.removedFromLibrary) {
+            "歌曲页正在更新，请等待分轨显示后重新检查"
+        }
+        if (previous != null) previous.submit(review, menu::removeReviewedSources)
+        return review
+    }
+
     fun restoreImportedTracks(tracks: List<Any>) {
         val store = visibility ?: return
+        CueSessionTrace.add("导入回调 音源=${tracks.size}")
         changeVisibility {
             val removed = store.recovery.value.removedFromLibrary
             if (removed.isEmpty()) return@changeVisibility
@@ -287,13 +429,47 @@ internal class NativeSongCue(
                     }
                 }
             }
+            CueSessionTrace.add("导入匹配 分轨=${keys.size} 移除记录=${removed.size}", CueSessionTrace.Mark.IMPORT)
             if (keys.isNotEmpty() && active()) {
-                clearCueSelection(rowKeys)
-                if (!active()) return@changeVisibility
-                audio.forEach(FolderCover.shared::invalidateSong)
-                store.restoreRemoved(keys)
+                publishRecovery(store, keys, rowKeys, audio) { store.restoreRemoved(keys) }
                 refreshAlbum(tracks.map(target::id))
             }
+        }
+    }
+
+    // Called from album inspection or the management worker, never the AWT event thread.
+    @JvmOverloads
+    fun recoverAlbum(plan: AlbumRecovery, automatic: Boolean = false) {
+        val store = checkNotNull(visibility) { "尚未读取移除记录" }
+        kotlinx.coroutines.runBlocking(visibilityWrites) {
+            check(active()) { "会话已结束" }
+            publishRecovery(store, plan.keys, plan.rows.values.toSet(), plan.files.keys) {
+                store.recoverAlbum(plan, automatic)
+            }
+            val action = if (automatic) "旧记录自动恢复" else "专辑恢复"
+            CueSessionTrace.add("$action 音源=${plan.files.size} 分轨=${plan.keys.size}", CueSessionTrace.Mark.IMPORT)
+        }
+    }
+
+    private fun publishRecovery(
+        store: SongVisibility, keys: Set<String>, rowKeys: Set<String>, audio: Collection<java.nio.file.Path>,
+        commit: () -> Unit
+    ) {
+        clearCueSelection(rowKeys)
+        check(active()) { "会话已结束" }
+        audio.forEach(FolderCover.shared::invalidateSong)
+        // Register the import before publishing visibility. A fast collector can
+        // otherwise commit all restored rows before it learns that they were imported.
+        val visibleKeys = keys - store.recovery.value.hiddenInSongs
+        synchronized(publishLock) {
+            awaitingImport.addAll(visibleKeys)
+            diagnostics.reimport = "已恢复 ${keys.size} 条分轨记录，等待歌曲页更新"
+        }
+        try {
+            commit()
+        } catch (failure: Throwable) {
+            synchronized(publishLock) { awaitingImport.removeAll(visibleKeys) }
+            throw failure
         }
     }
 
@@ -306,7 +482,7 @@ internal class NativeSongCue(
         }
     }
 
-    private fun changeVisibility(change: () -> Unit) {
+    private fun changeVisibility(change: () -> Unit) =
         previewScope.launch(visibilityWrites) {
             if (!active()) return@launch
             try {
@@ -315,9 +491,9 @@ internal class NativeSongCue(
                 if (active()) WorkshopApi.ui.toast(error.message ?: "无法保存歌曲页隐藏记录", WorkshopApi.Ui.ToastType.Warning)
             }
         }
-    }
+
     @Volatile private var selectionReady = false
-    private val cueMenuEntries = WeakHashMap<Any, String>()
+    private val cueMenuEntries = WeakHashMap<Any, CueMenuEntry>()
     private val keyboardKeys by lazy { NativeSongKeyboardKeys(target.itemBatch) }
     private val rangeSelection by lazy {
         target.selection?.let { NativeSongRange.resolve(target.listBuilder, it.stateType) }
@@ -520,11 +696,13 @@ internal class NativeSongCue(
             diagnostics.artistPage = "宿主接口不兼容：${error.javaClass.simpleName}"
             null
         }
+        importReady = importHook != null
         previewScope.launch { watchMount() }
         previewScope.launch { watchAutomatic() }
         previewScope.launch { watchExistingSongState() }
         return AutoCloseable {
             runCatching { artist?.close() }
+            importReady = false
             runCatching { importHook?.close() }
             locateBinding = null
             runCatching { locateHook?.close() }
@@ -649,31 +827,61 @@ internal class NativeSongCue(
         try {
             val selection = call.args[1]
             val mode = selection as? Enum<*>
-            val displayed = songStartGroups(groupsForDrawing(call.args.firstOrNull()))
-            val selectedSource = if (mode == null) {
+            val displayed = playbackGroups(call.args.firstOrNull())
+            val excluded = visibility?.playbackExclusions().orEmpty()
+            val wholeIndex = if (mode == null) {
                 val entity = checkNotNull(selection)
-                AlbumHookTarget.Track(target.id(entity), entity).also {
-                    CueAlbumSequence.clear()
-                    val credit = displayed?.playbackRows?.firstOrNull { row -> row.cue == null && row.source.id == it.id }
-                    CueSongOrder.startWholeFile(it, credit?.wholeArtist, active)
+                val source = AlbumHookTarget.Track(target.id(entity), entity)
+                val index = displayed?.songOrder?.startIndex(source.id, null, excluded)
+                val row = index?.let { displayed.playbackRows[it] }
+                if (row?.removed(excluded) == true) {
+                    // Reject a stale click before it can replace the current playback cursor.
+                    call.setResult(Unit)
+                    return
                 }
+                CueAlbumSequence.clear()
+                CueSongOrder.startWholeFile(source, row?.wholeArtist, active)
+                index
             } else {
                 CueAlbumSequence.clear()
                 null
             }
             if (call.args.getOrNull(2) == true) return
-            val visible = orderedStartGroups(displayed)
+            val random = mode?.name == "Random"
+            val ordered = CueSongOrder.isOrdered(mode?.name)
+            if ((random || ordered) && displayed == null && excluded.isNotEmpty() && mount.value.enabled) {
+                // A raw host refresh can temporarily expose only the physical images.
+                val input = latestInput.value
+                if (input != null && target.groupEntities(input.original) === call.args.firstOrNull() &&
+                    synchronized(publishLock) { publication?.input !== input } && indexedCues?.songs?.isNotEmpty() != false) {
+                    call.setResult(null)
+                    WorkshopApi.ui.toast("正在更新分轨，请稍后再试", WorkshopApi.Ui.ToastType.Warning)
+                    return
+                }
+            }
+            // When the final disc disappears the native page has only ordinary songs. Keep
+            // their Songs origin so a successful reimport can reconnect the active shuffle.
+            val recovering = displayed?.songOrder?.view != null && excluded.isNotEmpty() &&
+                (mode == null || random || ordered)
+            val visible = orderedStartGroups(displayed) ?: displayed?.takeIf { recovering } ?: displayed?.takeIf {
+                (random || ordered && excluded.isNotEmpty()) && !it.artistPage && (it.visibleCueTracks.isNotEmpty() ||
+                    it.playbackRows.isEmpty() && excluded.isNotEmpty())
+            }
             if (visible == null) {
                 if (mode != null) CueSongOrder.clear()
                 return
             }
             // Native groups deliberately omit virtual rows. Passing them to the host for Random
             // would start only ordinary files (or leave the previous album running for an empty list).
-            val index = visible.songOrder.startIndex(selectedSource?.id, mode?.name,
-                visibility?.recovery?.value?.removedFromLibrary.orEmpty()) ?: return
+            // Consume Random before starting. Neither an empty draw nor a failed seek may
+            // fall through to SPW's unfiltered, physical-file-only shuffle.
+            val consume = random || ordered && excluded.isNotEmpty()
+            if (consume) call.setResult(null)
+            val index = if (mode == null) wholeIndex ?: return
+                else visible.songOrder.startIndex(null, mode.name, excluded) ?: return
             mode?.let(target.playback::changeMode)
             beginOrderedPlayback(visible, index)
-            call.setResult(if (mode == null) Unit else null)
+            if (!consume) call.setResult(if (mode == null) Unit else null)
         } catch (error: Exception) {
             diagnostics.failed("歌曲页点播", error)
         } catch (error: LinkageError) {
@@ -693,7 +901,75 @@ internal class NativeSongCue(
     }
 
     private fun playVisibleSong(groups: SongGroups): (OrderedSong, Boolean, Boolean) -> Unit = { row, change, first ->
-        target.playback.playAt(row.source, row.cue?.startMs ?: 0L, change, groups.playbackTracks, replaceQueue = first, followSongs = true)
+        val excluded = visibility?.playbackExclusions().orEmpty()
+        if (!row.removed(excluded)) {
+            target.playback.playAt(row.source, row.cue?.startMs ?: 0L, change, groups.playbackScope(excluded),
+                replaceQueue = first, followSongs = true)
+        }
+    }
+
+    // The host submits an unexpanded list while a new projection is being prepared. It is
+    // not an instruction to deselect every CUE row. Never replay a saved set of checkboxes:
+    // a manual deselection made during that gap must win.
+    private fun selectionProjection(argument: Any?, previous: SongGroups?): SongGroups? {
+        songStartGroups(groupsForDrawing(argument))?.let { incoming ->
+            if (previous != null && previous !== incoming && !previous.artistPage &&
+                previous.songOrder.view != null && previous.songOrder.view == incoming.songOrder.view) {
+                // A delayed side effect from the two-row page can run after the user
+                // has already started selecting on the restored twelve-row page.
+                val latest = synchronized(publishLock) { publication }
+                if (latest != null && latest.flow.value === latest.value &&
+                    latest.flow === pageState.value &&
+                    songStartGroups(target.groupEntities(latest.value)) === previous) return previous
+            }
+            return incoming
+        }
+        if (previous == null || !active() || !mount.value.enabled) return null
+        if (argument === previous.selectableGroups) return previous
+        if (previous.artistPage) return null
+        val input = latestInput.value ?: return null
+        if (failedProjection.value === input) return null
+        // A retained Compose SideEffect can submit a fresh List instance or the native
+        // backing of the rendered projection. Its identity is not a visibility signal.
+        val native = target.groupEntities(input.original)
+        if (argument !is List<*> || (argument !== native && argument != native &&
+                argument != previous.selectableGroups && argument != previous.renderingGroups &&
+                argument != previous)) return null
+        val prior = synchronized(publishLock) { publication } ?: return null
+        if (prior.flow !== pageState.value || prior.input.query != input.query ||
+            songStartGroups(target.groupEntities(prior.value)) !== previous ||
+            prior.excluded != visibility?.hidden?.value.orEmpty() || prior.hideWhole != hideWholeTrack()) return null
+        // The selector needs the virtual entities even if the host re-sorts or updates
+        // playback metadata. Do not carry them across a changed library or replacement file.
+        if (prior.input.entities !== input.entities) {
+            val old = prior.input.entities
+            if (old.size != input.entities.size) return null
+            val paths = old.filterNotNull().associate { target.id(it) to target.path(it) }
+            if (paths.size != old.size || input.entities.any {
+                    it == null || !paths.containsKey(target.id(it)) || paths[target.id(it)] != target.path(it)
+                }) return null
+        }
+        return previous
+    }
+
+    private fun updateSelection(binding: NativeSongSelection, selector: Any, previous: SongGroups?, argument: Any?): SongGroups? {
+        val projected = selectionProjection(argument, previous)
+        if (projected == null) {
+            // An interim raw list has no CUE entities by design. Defer pruning until
+            // the real projection is ready. Removal and hide have their own committed state.
+            if (previous != null && !previous.artistPage && mount.value.enabled && active() &&
+                latestInput.value?.query == previous.songOrder.view?.query) {
+                val blocked = visibility?.hidden?.value.orEmpty()
+                if (blocked.isNotEmpty()) {
+                    val available = previous.selectionEntries.filterValues { it !in blocked }
+                    binding.reconcileCueKeys(selector, previous.selectionEntries, available)
+                }
+                return null
+            }
+            if (previous == null) return null
+        }
+        binding.reconcileCueKeys(selector, previous?.selectionEntries.orEmpty(), projected?.selectionEntries.orEmpty())
+        return projected
     }
 
     private fun installSelection(binding: NativeSongSelection, locate: NativeSongLocate?): AutoCloseable {
@@ -702,34 +978,36 @@ internal class NativeSongCue(
             { track ->
                 val store = visibility
                 if (store == null || !active()) null else synchronized(cueMenuEntries) {
-                    cueMenuEntries[track]?.takeUnless { it in store.hidden.value }
+                    cueMenuEntries[track]?.takeUnless { it.key in store.hidden.value }
                 }
             },
+            { visibility?.playbackExclusions().orEmpty() },
             { entries -> visibility?.let { hideSelectedEntries(it, entries) } },
             { entries -> visibility?.let { removeSelectedEntries(it, entries) } }
         )
-        val nativeGroups = WeakHashMap<Any, List<Any>>()
+        val nativeGroups = WeakHashMap<Any, SongGroups>()
         val setter = binding.groupSetter
         val groups = try {
             WorkshopApi.hookRegistrar.hookMethod(setter.declaringClass.name, setter.name, listOf(List::class.java.name), 50) {
                 before { call ->
                     val selector = call.thisObject ?: return@before
                     val argument = call.args[0]
-                    val projected = groupsForDrawing(argument) as? SongGroups
                     synchronized(nativeGroups) {
                         if (call.isOriginalSkipped || !selectionReady) return@synchronized
-                        if (projected == null && selector !in nativeGroups) return@synchronized
-                        binding.removeHiddenCueKeys(selector, projected?.cueKeys.orEmpty())
+                        val previous = nativeGroups[selector]
+                        val projected = updateSelection(binding, selector, previous, argument)
+                        if (projected == null && previous == null) return@synchronized
                         val layout = locate?.scrollState(selector)?.let(::layoutFor)
                         if (layout?.value?.groups != projected) layout?.value = null
                         if (projected == null) {
                             binding.state(selector)?.let { rangeSelection?.update(it, null) }
-                            nativeGroups.remove(selector)
+                            if (previous?.artistPage != false || !mount.value.enabled ||
+                                previous.songOrder.view?.query != latestInput.value?.query) nativeGroups.remove(selector)
                         } else {
                             try {
                                 call.args[0] = projected.selectableGroups
                                 call.setResult(call.invokeOriginal())
-                                nativeGroups[selector] = projected.renderingGroups
+                                nativeGroups[selector] = projected
                             } finally {
                                 call.args[0] = argument
                             }
@@ -749,7 +1027,7 @@ internal class NativeSongCue(
                     for ((selector, original) in nativeGroups) {
                         binding.state(selector)?.let { rangeSelection?.update(it, null) }
                         binding.removeHiddenCueKeys(selector, emptySet())
-                        setter.invoke(selector, original)
+                        setter.invoke(selector, original.renderingGroups)
                     }
                 } finally {
                     synchronized(locateLayouts) {
@@ -770,7 +1048,7 @@ internal class NativeSongCue(
                 if (!active()) return
                 observedSource = WeakReference(source)
                 if (pageState.value !== flow) {
-                    restorePublication()
+                    restorePublication(resetImport = false)
                     pageState.value = flow
                 }
             }
@@ -829,6 +1107,11 @@ internal class NativeSongCue(
         if (state != input.original && (!ownsState || current.input.original != input.original)) return
 
         val projected = inspect(input, hideWhole, apply = true, cached = false, excluded, revision)
+        // Prepare a native-only fallback off the UI thread and outside the publication lock.
+        val nativeOrder = if (projected === input.original && input.entities.isNotEmpty() &&
+            visibility?.recovery?.value?.removedFromLibrary?.isNotEmpty() == true) {
+            remap(input.original, emptyMap(), input.view(), revision)
+        } else null
         synchronized(publishLock) {
             if (!active() || !mount.value.enabled || pageState.value !== flow || latestInput.value !== input ||
                 hideWholeTrack() != hideWhole || visibility?.hidden?.value.orEmpty() != excluded || flow.value !== state ||
@@ -842,12 +1125,32 @@ internal class NativeSongCue(
             if (!flow.compareAndSet(state, projected)) return
             if (projected === input.original) {
                 publication = null
+                // A completed scan that actually lost the disc retires its old keys.
+                // Do not use a transient empty raw list or a stale queued callback as proof.
+                if (current != null && input.entities.isNotEmpty()) {
+                    val previous = songStartGroups(target.groupEntities(current.value))
+                    if (previous != null && previous.cueKeys.isNotEmpty()) EventQueue.invokeLater {
+                        if (active() && selectionReady && latestInput.value === input &&
+                            pageState.value === flow && flow.value === projected &&
+                            refreshRevision.value == revision && mount.value.enabled) {
+                            target.selection?.deselectCueRows(previous.cueKeys)
+                        }
+                    }
+                }
+                if (nativeOrder != null) {
+                    rawRows = WeakReference(target.groupEntities(input.original))
+                    rawView = input.view()
+                    rawOrder = nativeOrder
+                } else {
+                    rawOrder = null
+                }
                 diagnostics.restored()
                 return
             }
             val actual = flow.value
             if (actual === projected || (ownsState && actual === state && state == projected)) {
                 publication = Publication(flow, input, hideWhole, excluded, revision, actual)
+                songStartGroups(target.groupEntities(actual))?.let(::publishedSongs)
                 diagnostics.published(target.count(projected))
             }
         }
@@ -860,13 +1163,21 @@ internal class NativeSongCue(
         }
     }
 
-    private fun restorePublication() {
+    private fun restorePublication(resetImport: Boolean = true) {
         publication?.let { previous ->
             if (previous.flow.value === previous.value) {
                 previous.flow.compareAndSet(previous.value, previous.input.original)
             }
         }
         publication = null
+        rawRows.clear()
+        rawView = null
+        rawOrder = null
+        if (resetImport) {
+            CueSongOrder.forgetImport(songsOwner)
+            awaitingImport.clear()
+            restoredRevision = -1L
+        }
         failedProjection.value = null
     }
 
@@ -949,7 +1260,7 @@ internal class NativeSongCue(
                 for (entity in entities) {
                     if (entity == null) continue
                     val split = library.sources[entity]
-                    if (!hide || split == null) add(entity)
+                    if (split == null || !hide && !split.first().song.removalSource.exhausted(removedKeys)) add(entity)
                     split?.forEach { track ->
                         val key = track.song.visibilityKey
                         when {
@@ -966,11 +1277,11 @@ internal class NativeSongCue(
             } finally {
                 callbackCheck.remove()
             }
-            val groups = remap(preview, library.songs)
+            val groups = remap(preview, library.songs, input.view(), revision)
             if (apply && active() && latestInput.value === input) {
                 val full = if (input.query.isBlank()) groups else {
                     callbackCheck.set(CallbackCheck())
-                    try { remap(target.filterTracks(expanded, input.sort, input.grouped, ""), library.songs) }
+                    try { remap(target.filterTracks(expanded, input.sort, input.grouped, ""), library.songs, input.view(""), revision) }
                     finally { callbackCheck.remove() }
                 }
                 if (latestInput.value === input && refreshRevision.value == revision) bookletSongs = full
@@ -1089,15 +1400,17 @@ internal class NativeSongCue(
         val wholeArtist = sourceArtist ?: sheet.albumPerformer ?: LibraryProbe.releaseNameArtist(audio, target.title(entity))
         val album = target.album(entity) ?: sheet.title.orEmpty()
         val artwork = cachedArtwork?.takeIf { it.cueFile == cue.path } ?: SongArtwork(id, audio, cue.path)
+        val removalSource = CueRemovalSource(source, segments.map(SongVisibility::key))
         val split = buildList {
-            for (segment in segments) {
+            for ((offset, segment) in segments.withIndex()) {
                 val window = CuePlaybackWindow.from(segment, fileDuration) ?: continue
                 val key = cueRowKey(id, segment.number)
                 if (key in originalIds || key in songs) continue
                 val artist = segment.performer ?: sourceArtist.orEmpty()
                 val row = target.trackForFilter(entity, key, segment, artist, window.durationMs)
-                val song = Song(key, SongVisibility.key(segment), source, segment, artist, wholeArtist, album, artwork, fileDuration, window.durationMs)
-                synchronized(cueMenuEntries) { cueMenuEntries[row] = song.visibilityKey }
+                val song = Song(key, removalSource.keys[offset], source, segment, artist, wholeArtist, album, artwork,
+                    fileDuration, window.durationMs, removalSource)
+                synchronized(cueMenuEntries) { cueMenuEntries[row] = CueMenuEntry(song.visibilityKey, removalSource) }
                 add(ProjectedTrack(row, song))
                 songs[key] = song
             }
@@ -1105,8 +1418,8 @@ internal class NativeSongCue(
         if (split.isNotEmpty()) sources[entity] = split
     }
 
-    private fun remap(state: Any, songs: Map<String, Song>): SongGroups =
-        remapGroups(target.groupEntities(state).filterNotNull(), songs)
+    private fun remap(state: Any, songs: Map<String, Song>, view: CueSongOrder.View, revision: Long): SongGroups =
+        remapGroups(target.groupEntities(state).filterNotNull(), songs).also { it.songOrder.attach(view, revision) }
 
     // Artist details have their own state and filter; never publish into the main Songs state.
     fun projectArtistGroups(groups: List<*>, hide: Boolean, excluded: Set<String>): ArtistSongProjection? {
@@ -1146,7 +1459,8 @@ internal class NativeSongCue(
         buildList {
             for (entity in tracks.filterNotNull()) {
                 val split = library.sources[entity]
-                if (!hide || split == null) add(entity)
+                if (split == null || !hide && !split.first().song.removalSource.exhausted(
+                        visibility?.recovery?.value?.removedFromLibrary.orEmpty())) add(entity)
                 split?.forEach { if (it.song.visibilityKey !in excluded) add(it.entity) }
             }
         }
@@ -1160,12 +1474,12 @@ internal class NativeSongCue(
         val rowPlans = mutableListOf<GroupPlan>()
         val playbackRows = mutableListOf<OrderedSong>()
         val playbackTracks = mutableListOf<AlbumHookTarget.Track>()
-        val queued = hashSetOf<String>()
+        val queued = PositionIndex<String>(groups.sumOf { target.tracksIn(it).size })
         val cueSources = mutableMapOf<String, SongArtwork>()
-        val wholeArtists = mutableMapOf<Any, String?>()
+        val wholeSongs = mutableMapOf<Any, Song>()
         for (song in songs.values) {
             cueSources[song.source.id] = song.artwork
-            wholeArtists[song.source.entity] = song.wholeArtist
+            wholeSongs[song.source.entity] = song
         }
         val nativeGroups = mutableListOf<Any>()
         val renderingGroups = groups.map { group ->
@@ -1186,8 +1500,9 @@ internal class NativeSongCue(
                     rows.add(RowPlan.Cue(song, playbackRows.size))
                 }
                 val source = song?.source ?: AlbumHookTarget.Track(id, entity)
-                playbackRows.add(OrderedSong(source, song?.track, wholeArtists[entity], song?.visibilityKey))
-                if (queued.add(source.id)) playbackTracks.add(source)
+                val whole = if (song == null) wholeSongs[entity] else null
+                playbackRows.add(OrderedSong(source, song?.track, whole?.wholeArtist, song?.visibilityKey, whole?.removalSource))
+                if (queued.put(source.id, playbackTracks.size) < 0) playbackTracks.add(source)
             }
             rowPlans.add(GroupPlan(originals.size, rows))
             // The backing list must change even when the source row is kept. The host can otherwise
@@ -1195,7 +1510,8 @@ internal class NativeSongCue(
             nativeGroups.add(target.replaceTracks(group, ordinary))
             target.replaceTracks(group, originals)
         }
-        return SongGroups(nativeGroups, renderingGroups, groups, rowPlans, playbackRows, playbackTracks, artistPage)
+        val sources = if (artistPage) playbackTracks else SongPlaybackList.fromProjection(playbackTracks, queued)
+        return SongGroups(nativeGroups, renderingGroups, groups, rowPlans, playbackRows, sources, artistPage)
     }
 
     private fun unprojectedCoverRows(groups: List<*>): List<GroupPlan>? {
@@ -1415,11 +1731,14 @@ internal class NativeSongCue(
             val items = CueRemoval.menu(
                 { changeVisibility { store.hide(song.visibilityKey) } },
                 { removeSelectedEntries(store, setOf(song.visibilityKey)) },
-                { selectedRemovalEntries(selection, selectionState, groups.selectionEntries) },
+                {
+                    if (selection == null || selectionState == null || song.key !in selection.keys(selectionState)) emptySet()
+                    else selectedRemovalEntries(selection, selectionState, groups.selectionEntries)
+                },
                 { removeSelectedEntries(store, it) },
                 { hideSelectedEntries(store, it) }
             )
-            SongContextMenu(items, song.key, menuRequest) { input ->
+            SongContextMenu(items, song.key, song.visibilityKey, song.removalSource, menuRequest, selection?.songMenu) { input ->
                 SongRow(row, selection, selectionState, groups, focusOnPress.then(input))
             }
         }
@@ -1431,12 +1750,16 @@ internal class NativeSongCue(
         return CueRemoval.selectedEntries(entries, selection.keys(state), store)
     }
 
-    private fun removeSelectedEntries(store: SongVisibility, entries: Set<String>) = changeVisibility {
-        val rowKeys = synchronized(cueMenuEntries) {
-            cueMenuEntries.entries.filter { it.value in entries }.mapTo(hashSetOf()) { target.id(it.key) }
-        }
-        store.remove(entries)
-        clearCueSelection(rowKeys)
+    private fun removeSelectedEntries(store: SongVisibility, entries: Set<String>) {
+        CueSessionTrace.add("移除请求 分轨=${entries.size}", CueSessionTrace.Mark.REMOVE)
+        val reservation = store.reserveRemoval(entries)
+        changeVisibility {
+            store.remove(entries)
+            val rowKeys = synchronized(cueMenuEntries) {
+                cueMenuEntries.entries.filter { it.value.key in entries }.mapTo(hashSetOf()) { target.id(it.key) }
+            }
+            clearCueSelection(rowKeys)
+        }.invokeOnCompletion { reservation.close() }
     }
 
     private fun hideSelectedEntries(store: SongVisibility, entries: Set<String>) =
@@ -1478,12 +1801,14 @@ internal class NativeSongCue(
                                 LibraryProbe.playAlbumTrack(song.track, song.fileDuration, { active() && context.isActive }) { at, change ->
                                     // The logical index belongs to this exact projection and excludes headings.
                                     val index = row.playbackIndex
+                                    val excluded = visibility?.playbackExclusions().orEmpty()
+                                    check(!groups.playbackRows[index].removed(excluded)) { "该分轨已从音乐库移除" }
                                     if (!groups.artistPage) {
                                         beginOrderedPlayback(groups, index)
                                     } else {
                                         CueAlbumSequence.clear()
                                         CueSongOrder.clear()
-                                        target.playback.playAt(song.source, at, change, groups.playbackTracks)
+                                        target.playback.playAt(song.source, at, change, groups.playbackScope(excluded), replaceQueue = excluded.isNotEmpty())
                                     }
                                 }
                             }
@@ -1589,7 +1914,7 @@ internal class NativeSongCue(
     }
 }
 
-private fun cueRowKey(sourceId: String, number: Int): String =
+internal fun cueRowKey(sourceId: String, number: Int): String =
     "$CUE_SONG_KEY_PREFIX${sourceId.length}:$sourceId:$number"
 
 @OptIn(ExperimentalComposeUiApi::class)

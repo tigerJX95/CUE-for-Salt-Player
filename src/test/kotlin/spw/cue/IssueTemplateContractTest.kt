@@ -50,4 +50,24 @@ class IssueTemplateContractTest {
         assertTrue(platform.contains("Windows · Steam"))
         assertTrue(platform.contains("Linux · Steam"))
     }
+
+    @Test fun releaseGuidesExplainHowToViewCopyAndSubmitDiagnostics() {
+        val guides = mapOf(
+            "README.md" to "如何查看、复制和提交诊断报告",
+            "README_EN.md" to "How to view, copy and submit diagnostic reports"
+        )
+        val labels = listOf("复制多选与随机记录","复制诊断摘要","复制原生接口报告")
+        for ((name, heading) in guides) {
+            val text = Files.readString(Path.of("docs", name))
+            val guide = text.substringAfter("## $heading\n", "").substringBefore("\n## ")
+            for (part in labels + listOf("Ctrl+Alt+U","Ctrl+V","UTF-8",".txt","/issues/new","60",
+                    if (name=="README.md") "隐私" else "privacy")) {
+                assertTrue("$name missing $part in the reporting section", guide.contains(part))
+            }
+        }
+        val template = Files.readString(Path.of(".github/ISSUE_TEMPLATE/问题反馈-bug-report.yml"))
+        for (part in listOf("Ctrl+Alt+U","复制多选与随机记录",".txt","README.md#","README_EN.md#")) {
+            assertTrue("Missing reporting help in issue form: $part",template.contains(part))
+        }
+    }
 }

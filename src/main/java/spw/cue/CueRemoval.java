@@ -19,6 +19,11 @@ final class CueRemoval {
         currentStore = store;
     }
 
+    static Set<String> playbackExclusions() {
+        SongVisibility store = currentStore;
+        return store == null ? Set.of() : store.playbackExclusions();
+    }
+
     static MutableState<Set<String>> albumState(Set<String> removed) {
         return SnapshotStateKt.mutableStateOf(removed, SnapshotStateKt.structuralEqualityPolicy());
     }
@@ -27,14 +32,32 @@ final class CueRemoval {
         EventQueue.invokeLater(() -> state.setValue(removed));
     }
 
+    // A missing sheet is not evidence of removal. Read the observable set so a
+    // successful reimport also updates an album that has remained open.
+    static boolean fullyRemoved(AlbumCue album) {
+        SongVisibility store = currentStore;
+        if (store == null || album == null || album.getTracks().isEmpty()) return false;
+        Set<String> removed = store.getAlbumRemoved().getValue();
+        if (removed.isEmpty()) return false;
+        return removed.containsAll(album.getRemovalKeys());
+    }
+
     static AlbumCue visibleAlbum(AlbumCue album) {
         SongVisibility store = currentStore;
         if (store == null) return album;
         Set<String> removed = store.getAlbumRemoved().getValue();
         if (removed.isEmpty()) return album;
         var tracks = album.getTracks();
-        var visible = tracks.stream().filter(track -> !removed.contains(SongVisibility.Companion.key(track))).toList();
-        return visible.size() == tracks.size() ? album : new AlbumCue(visible, album.getDurationMs());
+        var keys = album.getRemovalKeys();
+        java.util.ArrayList<CueTrack> visible = null;
+        for (int i = 0; i < keys.size(); i++) {
+            if (removed.contains(keys.get(i))) {
+                if (visible == null) visible = new java.util.ArrayList<>(tracks.subList(0, i));
+            } else if (visible != null) {
+                visible.add(tracks.get(i));
+            }
+        }
+        return visible == null ? album : new AlbumCue(List.copyOf(visible), album.getDurationMs());
     }
 
     static Set<String> selectedEntries(Map<String, String> visibleEntries, Set<?> selectedKeys, SongVisibility store) {
@@ -57,7 +80,7 @@ final class CueRemoval {
             Function0<Unit> removeAction = entries.isEmpty() ? remove : () -> removeSelected.invoke(entries);
             Function0<Unit> hideAction = entries.isEmpty() ? hide : () -> hideSelected.invoke(entries);
             return List.of(
-                new ContextMenuItem("从曲库移除所选分轨（" + count + "）", removeAction),
+                new ContextMenuItem("从音乐库中移除（" + count + "）", removeAction),
                 new ContextMenuItem("从歌曲页隐藏所选分轨（" + count + "）", hideAction)
             );
         };

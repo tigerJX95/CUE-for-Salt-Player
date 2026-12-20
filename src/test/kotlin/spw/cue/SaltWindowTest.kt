@@ -95,26 +95,46 @@ class SaltWindowTest {
         }
     }
 
-    @Test fun trackWindowUsesSeparateCheckAndPlaybackActionsAndLocatesAcrossDiscs() {
+    // Keep desktop snapshot notifications, semantic actions and rendering on the same UI thread.
+    @Test fun trackWindowUsesSeparateCheckAndPlaybackActionsAndLocatesAcrossDiscs() = java.awt.EventQueue.invokeAndWait {
         val tracks = List(160) { index ->
             val number = index % 80 + 1
             CueTrack(number, "Example ${index + 1}", "Artist", Path.of("CD${index / 80 + 1}.wav"),
                 number * 600L, (number + 1) * 600L, null, null)
         }
         val result = ProbeResult(CueSheet("UTF-8", "Example", tracks), emptyMap(), null)
-        val records = SongVisibilityRecords(setOf(SongVisibility.key(tracks.first())))
+        val records = SongVisibilityRecords(setOf(SongVisibility.key(tracks.first())), setOf("legacy"))
+        val current = mutableStateOf(result)
+        val visibility = mutableStateOf(records)
+        var recovered: AlbumRecovery? = null
+        var cleanupCalls = 0
+        val legacy = CueCleanup(mapOf(Path.of("legacy.wav") to
+            CueRemovalSource(AlbumHookTarget.Track("legacy", Any()), listOf("legacy"))))
         var selected = -1
         var played = -1
         val diagnostics = mutableStateOf(false)
+        val api = mutableStateOf(false)
+        var copied = ""
         val scene = ImageComposeScene(650, 560, Density(1f), LayoutDirection.Ltr) {
             ProbeWindowTheme { colors ->
                 ProbeWindowContent(
-                    colors, tracks.last(), "test", null, result, 0, "Ready", false, "Play",
-                    diagnostics.value, "Report\n".repeat(100), false, listOf("a", "b"), true,
+                    colors, tracks.last(), "test", null, current.value, 0, "Ready", false, "Play",
+                    diagnostics.value, "Report\n".repeat(100), api.value, listOf("a", "b"), true,
                     onDiscover = {}, onOpen = {}, onSelect = { selected = it }, onPlay = { played = it },
                     onToggleDiagnostics = { diagnostics.value = !diagnostics.value },
-                    onShowApi = {}, onRetry = {}, onRefreshReport = {}, onDiagnoseSongs = {}, onMountSongs = {},
-                    onCopyRecognition = { true }, visibility = records, onRestoreHiddenSongs = {}, onSeek = {}
+                    onShowApi = { api.value = !api.value }, onRetry = {}, onRefreshReport = {}, onDiagnoseSongs = {}, onMountSongs = {},
+                    onCopyRecognition = { copied = it; true }, visibility = visibility.value, onRestoreHiddenSongs = {}, onSeek = {},
+                    onRecoverAlbum = {
+                        recovered = it
+                        visibility.value = records
+                    },
+                    onCleanup = { preview ->
+                        if (preview != null) {
+                            assertSame(legacy, preview)
+                            cleanupCalls++
+                        }
+                        legacy
+                    }
                 )
             }
         }
@@ -161,8 +181,44 @@ class SaltWindowTest {
             assertEquals(-1, played)
             click("识别诊断")
             assertTrue(has("Report"))
+            click("复制多选与随机记录")
+            assertTrue(copied.contains("多选与随机播放"))
+            click("原生接口报告")
+            click("复制原生接口报告")
+            assertEquals("Report\n".repeat(100), copied)
+            assertTrue(has("已复制"))
+            click("CUE 诊断")
+            click("检查残留整轨")
+            assertTrue(has("legacy.wav"))
+            click("取消")
+            assertEquals(0, cleanupCalls)
+            click("检查残留整轨")
+            click("确认移除 1 个整轨")
+            assertEquals(1, cleanupCalls)
+            assertTrue(has("已提交椒盐处理"))
             click("返回分轨")
             assertTrue(has("Example 160"))
+            val discs = tracks.groupBy { it.audio }.entries.toList()
+            current.value = result.copy(
+                matches = discs.mapIndexed { i, (file, _) -> file to
+                    com.xuncorp.spw.workshop.api.PlaybackExtensionPoint.MediaItem("Demo", "", "", "",
+                        file.toString(), id = listOf("a", "b")[i], duration = 800000)
+                }.toMap(),
+                albumRecognition = discs.map { (file, group) ->
+                    AlbumCueRecognitionSource(file, file.resolveSibling("test.cue"), group, 800000, true, CueDiscoveryIssue.NoCue)
+                })
+            visibility.value = records.copy(removedFromLibrary = tracks.mapTo(hashSetOf(), SongVisibility::key))
+            draw()
+            assertTrue(has("160 条分轨"))
+            assertFalse(has("暂无分轨"))
+            click("恢复本专辑分轨")
+            click("取消")
+            assertNull(recovered)
+            click("恢复本专辑分轨")
+            click("确认恢复")
+            assertEquals(160, recovered?.keys?.size)
+            assertFalse(has("恢复本专辑分轨"))
+            assertTrue(has("160 / 160 轨"))
         } finally {
             scene.close()
         }

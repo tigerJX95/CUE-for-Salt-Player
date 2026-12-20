@@ -64,6 +64,8 @@ internal class CueAlbumSequence(
     companion object {
         private val current = AtomicReference<Position?>(null)
 
+        fun hasSelection(): Boolean = current.get()?.sequence?.active() == true
+
         fun clear() {
             current.set(null)
         }
@@ -122,13 +124,20 @@ internal class CueAlbumSequence(
 
         private fun destination(from: Position, step: Int, loop: Boolean = false): Destination? {
             val discs = from.sequence.discs
-            val adjacent = from.index + step
-            val index = if (loop && adjacent == discs.size) 0 else adjacent
-            val disc = discs.getOrNull(index) ?: return null
-            val visible = CueRemoval.visibleAlbum(disc.cue).tracks
-            val ordered = if (step > 0) visible else visible.asReversed()
-            val track = ordered.firstOrNull { CuePlaybackWindow.from(it, disc.cue.durationMs) != null } ?: return null
-            return Destination(index, track)
+            // A retained album can outlive a removal. Skip only confirmed removed
+            // images. A regular song remains a boundary owned by the native player.
+            var index = from.index
+            repeat(discs.size) {
+                index += step
+                if (loop && index == discs.size) index = 0
+                val disc = discs.getOrNull(index) ?: return null
+                val visible = CueRemoval.visibleAlbum(disc.cue).tracks
+                if (visible.isEmpty() && disc.cue.tracks.isNotEmpty()) return@repeat
+                val ordered = if (step > 0) visible else visible.asReversed()
+                val track = ordered.firstOrNull { CuePlaybackWindow.from(it, disc.cue.durationMs) != null } ?: return null
+                return Destination(index, track)
+            }
+            return null
         }
 
         private fun move(from: Position, step: Int, loop: Boolean = false): CueTrack? {

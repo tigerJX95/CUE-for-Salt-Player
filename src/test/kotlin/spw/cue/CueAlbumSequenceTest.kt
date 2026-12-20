@@ -234,6 +234,24 @@ class CueAlbumSequenceTest {
         assertEquals(listOf("cd1", "cd2", "cd1", "cd2"), requests.map { it.first })
     }
 
+    @Test fun retainedAlbumSkipsRemovedDiscsButNeverSkipsAnOrdinarySong() {
+        val store = SongVisibility(temp.root.toPath().resolve("visibility.txt"))
+        CueRemoval.bind(store)
+        val sequence = CueAlbumSequence(listOf(first, second, third)) { active }
+        sequence.select(first.id, 0, false)
+        store.remove(second.cue.tracks.mapTo(hashSetOf(), SongVisibility::key))
+        EventQueue.invokeAndWait {}
+        assertEquals(third.cue.tracks.first(), CueAlbumSequence.step(first.cue.tracks.last(), 1))
+        assertEquals(first.cue.tracks.last(), CueAlbumSequence.step(third.cue.tracks.first(), -1))
+        CueAlbumSequence(listOf(first, second, null, third)) { active }.select(first.id, 0, false)
+        assertNull(CueAlbumSequence.advanceAtNativeEnd("Circle"))
+        store.remove(first.cue.tracks.mapTo(hashSetOf(), SongVisibility::key))
+        EventQueue.invokeAndWait {}
+        start()
+        assertFalse(CueAlbumSequence.hasNativeSuccessor("Circle"))
+        assertNull(CueAlbumSequence.advanceAtNativeEnd("Circle"))
+    }
+
     private fun start() = CueAlbumSequence(listOf(first, second)) { active }.select(first.id, 0, false)
 
     private fun disc(id: String, start: Long, secondStart: Long): CueAlbumSequence.Disc {
