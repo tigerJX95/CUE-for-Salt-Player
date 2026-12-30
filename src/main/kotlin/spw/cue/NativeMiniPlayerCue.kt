@@ -40,6 +40,8 @@ import java.awt.EventQueue
 internal class NativeMiniPlayerCue(
     private val lookup: PlaybackCueLookup,
     private val active: () -> Boolean,
+    private val lyrics: CurrentCueLyrics,
+    private val windowsCoverSync: WindowsCoverSync,
     private val removed: () -> Set<String> = { emptySet() },
     private val report: (String) -> Unit
 ) : AutoCloseable {
@@ -65,6 +67,7 @@ internal class NativeMiniPlayerCue(
     @Volatile private var progressStatus = "等待注册"
     @Volatile private var taskbarProgressStatus = ""
     @Volatile private var mediaStatus = ""
+    @Volatile private var coverResubmits = 0
     private var windowsMedia: WindowsCueMedia? = null
     @Volatile private var rowStatus = "等待注册"
     @Volatile private var albumAccentStatus = "等待绑定"
@@ -130,6 +133,7 @@ internal class NativeMiniPlayerCue(
         }
         albumAccentStatus = "使用宿主 SaltUI 配色"
         status("跟踪当前分轨")
+        runCatching { HostLyricsReload() }.getOrNull()?.let { lyrics.bind(it::request) }
         scope.launch {
             var observedItem: Any? = null
             combine(host.current, cueRevision, CueSongOrder.wholeSourceId) { item, _, _ -> item }.collectLatest { item ->
@@ -194,28 +198,40 @@ internal class NativeMiniPlayerCue(
         }, ::reportMedia)
         windowsMedia = media
         scope.launch {
+            windowsCoverSync.observe({
+                display.value?.item?.takeIf { followsCue(it) }
+            }) { item ->
+                coverResubmits++
+                refreshWindowsMedia(media, item)
+            }
+        }
+        scope.launch {
             var lastItem: Any? = null
             display.collectLatest { match ->
                 // Restore the host title if the user picks the whole file in the same queue.
                 val item = match?.item ?: lastItem
                 lastItem = match?.item
                 if (item == null || !active() || host.current.value !== item) return@collectLatest
-                try {
-                    media.refresh(item)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    reportMedia("刷新失败（${error.cause?.javaClass?.simpleName ?: error.javaClass.simpleName}）")
-                } catch (error: LinkageError) {
-                    reportMedia("宿主签名不匹配（${error.javaClass.simpleName}）")
-                }
+                refreshWindowsMedia(media, item)
             }
         }
         return hook
     }
 
+    private suspend fun refreshWindowsMedia(media: WindowsCueMedia, item: Any) {
+        try {
+            media.refresh(item)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            reportMedia("刷新失败（${error.cause?.javaClass?.simpleName ?: error.javaClass.simpleName}）")
+        } catch (error: LinkageError) {
+            reportMedia("宿主签名不匹配（${error.javaClass.simpleName}）")
+        }
+    }
+
     private fun reportMedia(message: String) {
-        mediaStatus = " · Windows 锁屏 $message"
+        mediaStatus = " · Windows 锁屏 $message · 补图刷新请求=$coverResubmits"
         publishStatus()
     }
 
@@ -270,7 +286,7 @@ internal class NativeMiniPlayerCue(
             }
         }
 
-    private fun audioPath(item: Any) = LibraryProbe.localPath(host.path.invoke(item) as? String)
+    private fun audioPath(item: Any) = host.audioPath(item)
 
     private fun followsCue(item: Any): Boolean =
         active() && host.current.value === item && !CueSongOrder.isWholeFile(host.id.invoke(item) as? String)
@@ -282,6 +298,7 @@ internal class NativeMiniPlayerCue(
     }
 
     private fun clearDisplay() {
+        lyrics.clear(host.current.value?.let { host.id.invoke(it) as? String })
         textBinding?.restoreVisibleLabels()
         display.value = null
         cueFileArtist.value = null
@@ -356,6 +373,11 @@ internal class NativeMiniPlayerCue(
             }
         }.distinctUntilChanged().collect { track ->
             if (followsCue(item)) {
+                if (track != null && id != null) {
+                    lyrics.select(scope, id, track) { followsCue(item) }
+                } else {
+                    lyrics.clear(id)
+                }
                 display.value = track?.let { Display(item, tracks, it) }
                 if (track == null) {
                     textBinding?.restoreVisibleLabel(Role.TITLE)
@@ -564,6 +586,7 @@ internal class NativeMiniPlayerCue(
     }
 
     override fun close() {
+        lyrics.clear()
         discLink.close()
         CueAlbumSequence.clear()
         if (PlaybackProbe.queuePlaybackOwnsEnd === queueEndProbe) PlaybackProbe.queuePlaybackOwnsEnd = null
@@ -627,6 +650,8 @@ internal class HostCurrentPlayback {
     private val progressType = checkNotNull(progressGetter.flowType()) { "未找到宿主播放进度" }
     private val mediaFields = HostCatalog.accessors(media.getConstructor(*Array(6) { String::class.java }))
     val path = mediaFields.last()
+    private val currentPath = PlaybackPath()
+    fun audioPath(item: Any) = currentPath.resolve(path.invoke(item) as? String)
     val id = mediaFields.first()
     private val progressFields = HostCatalog.accessors(
         progressType.getConstructor(Long::class.javaPrimitiveType, Long::class.javaPrimitiveType)
@@ -641,6 +666,7 @@ internal class HostCurrentPlayback {
     }
 
     fun title(item: Any): String? = mediaFields[1].invoke(item) as? String
+    fun albumTitle(item: Any): String? = (mediaFields[3].invoke(item) as? String)?.takeIf { it.isNotBlank() }
 
     fun trackArtist(item: Any): String? = (mediaFields[2].invoke(item) as? String).artistName()
 

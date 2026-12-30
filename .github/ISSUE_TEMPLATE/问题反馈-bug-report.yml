@@ -24,10 +24,10 @@ body:
     attributes:
       label: 🎵 播放器版本 / Player Version
       description: |
-        请填写椒盐播放器的版本，可在播放器的关于页面查看。
+        填写椒盐版本。可按 Ctrl+Alt+U 核对报告顶部的版本和渠道，若插件无法启动，请查看播放器关于页面。
 
-        Enter the Salt Player version shown on the About page.
-      placeholder: 例如 / e.g. 1.20.0
+        Check the version and channel at the top of the Ctrl+Alt+U report. If the plugin fails to start, use the player’s About page.
+      placeholder: 例如 / e.g. 1.21.0
     validations:
       required: true
 
@@ -49,7 +49,7 @@ body:
         请填写 CUE for Salt Player 的版本，可在椒盐的模组管理中查看。
 
         Enter the CUE for Salt Player version shown in Salt Player’s mod manager.
-      placeholder: 例如 / e.g. v1.4.0
+      placeholder: 例如 / e.g. v1.5.0
     validations:
       required: true
 
@@ -105,6 +105,10 @@ body:
         复现后按 Ctrl+Alt+U 打开「诊断」。多选或随机问题请立即点击「复制多选与随机记录」，说明使用了上一首、下一首还是自然结束。其他问题可按 [诊断报告指南](https://github.com/tigerJX95/CUE-for-Salt-Player/blob/HEAD/docs/README.md#如何查看复制和提交诊断报告) 选择报告。检查隐私后直接粘贴，或附上 UTF-8 的 .txt 文件。
 
         After reproducing the issue, open Diagnostics with Ctrl+Alt+U. For selection or shuffle issues, click “复制多选与随机记录” and specify Previous, Next or natural end. See the [diagnostic report guide](https://github.com/tigerJX95/CUE-for-Salt-Player/blob/HEAD/docs/README_EN.md#how-to-view-copy-and-submit-diagnostic-reports). Review the text for private information, then paste it or attach a UTF-8 .txt file.
+
+        封面问题请注明渲染后端、缺图位置、是否跨碟切歌，并附「播放封面」「封面现场」「封面绘制」三行。锁屏缺图请附「Windows 锁屏」状态。
+
+        For artwork issues, include the renderer, affected view, whether you switched discs, and the lines 播放封面, 封面现场 and 封面绘制. For missing lock screen artwork, include Windows 锁屏.
 
         可附截图、录屏或分轨窗口的诊断信息。如果问题与识别有关，请注明音频格式、外置或内嵌 CUE、单碟或多碟。必要时可附 CUE 中的 FILE 和 INDEX 行。上传前请移除个人信息和本地路径。
 

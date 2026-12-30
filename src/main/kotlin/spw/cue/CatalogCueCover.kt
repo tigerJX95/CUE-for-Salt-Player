@@ -15,18 +15,43 @@ internal class CatalogCueCover(
     private val page: (String?, Int, Long) -> List<MediaItem> = { after, limit, timeout ->
         WorkshopApi.library.getTracks(after, limit).toCompletableFuture().get(timeout, TimeUnit.NANOSECONDS)
     },
-    private val clock: () -> Long = System::nanoTime
+    private val clock: () -> Long = System::nanoTime,
+    private val embedded: (String) -> ByteArray? = { id ->
+        WorkshopApi.library.getCoverById(id).toCompletableFuture().get(2, TimeUnit.SECONDS)
+    }
 ) {
     private var snapshot: List<MediaItem>? = null
     private var expiresAt = 0L
 
-    fun load(query: CatalogCoverQuery, preferred: Path?, active: () -> Boolean): BufferedImage? {
+    fun load(query: CatalogCoverQuery, preferred: Path?, active: () -> Boolean): BufferedImage? =
+        findCover(query, preferred, false, active)
+
+    fun loadPortrait(query: CatalogCoverQuery, active: () -> Boolean): BufferedImage? {
+        if (query.album != null || query.name.isBlank()) return null
+        val files = CreditPortraits.files(query.name)
+        for (audio in files) {
+            checkActive(active)
+            FolderCover.loadCatalog(audio)?.let { return it }
+        }
+        return findCover(query, null, true, active)
+    }
+
+    private fun findCover(
+        query: CatalogCoverQuery, preferred: Path?, portrait: Boolean, active: () -> Boolean
+    ): BufferedImage? {
         if (query.name.isBlank() && query.album.isNullOrBlank()) return null
         val matching = sources(active).filter { item ->
             if (query.album != null) {
                 item.album == query.album && (query.name.isBlank() ||
                     matchesArtist(query.name, item.albumArtist.ifBlank { item.artist }))
-            } else matchesArtist(query.name, if (query.albumArtist) item.albumArtist else item.artist)
+            } else {
+                val credit = when {
+                    !query.albumArtist -> item.artist
+                    portrait && item.albumArtist.isBlank() -> item.artist
+                    else -> item.albumArtist
+                }
+                matchesArtist(query.name, credit)
+            }
         }
         val paths = matching.mapNotNull { item -> LibraryProbe.pathOf(item)?.let { item to it } }
             .distinctBy { it.second }.take(512)
@@ -40,6 +65,40 @@ internal class CatalogCueCover(
             val audio = group.map { it.second }
             val image = if (audio.size > 1) FolderCover.loadAlbum(audio) else FolderCover.loadCatalog(audio.single())
             if (image != null) return image
+            if (query.album != null) {
+                return albumFallback(group.map { (item, file) -> item.id to file }, active)
+            }
+        }
+        // Prefer a directory image from any matching release before requesting
+        // library artwork. Keep the lookup bound per artist, not per album.
+        if (portrait && groups.isNotEmpty()) {
+            val candidates = groups.asSequence().flatten().take(2).map { (item, file) -> item.id to file }.toList()
+            return albumFallback(candidates, active)
+        }
+        return null
+    }
+
+    // Only use IDs belonging to this album's verified CUE sources. Never borrow
+    // artwork from whatever happens to be playing. Bound the second lookup phase.
+    internal fun albumFallback(sources: List<Pair<String, Path>>, active: () -> Boolean): BufferedImage? {
+        val candidates = sources.distinctBy { it.second }.take(2)
+        for ((_, path) in candidates) {
+            checkActive(active)
+            val cue = CueDiscovery.find(path) ?: continue
+            FolderCover.loadSong(path, cueFile = cue.path)?.let { return it }
+        }
+        for ((id, _) in candidates) {
+            checkActive(active)
+            if (id.isBlank()) continue
+            val bytes = try {
+                embedded(id)
+            } catch (_: java.util.concurrent.ExecutionException) {
+                null
+            } catch (_: java.util.concurrent.TimeoutException) {
+                null
+            }
+            checkActive(active)
+            if (bytes != null) FolderCover.decodeEmbedded(bytes, 512)?.let { return it }
         }
         return null
     }

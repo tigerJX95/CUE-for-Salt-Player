@@ -19,7 +19,7 @@ internal object EmbeddedFlacCue {
     fun find(audio: Path): LocatedCue? = if (supports(audio)) Scanner().find(audio) else null
 
     // Owned by one sequential scan. Only the scratch bytes are reused, never a file cursor.
-    class Scanner {
+    class Scanner(private val onCue: ((Path) -> Unit)? = null) {
         private val window by lazy(LazyThreadSafetyMode.NONE) { ByteBuffer.allocate(1024) }
 
         fun find(audio: Path): LocatedCue? {
@@ -35,7 +35,7 @@ internal object EmbeddedFlacCue {
         fun readRegularFile(audio: Path): LocatedCue? {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
             return try {
-                FileChannel.open(audio, READ).use { file -> read(Metadata(file, window), audio) }?.let { LocatedCue(audio, it) }
+                FileChannel.open(audio, READ).use { file -> read(Metadata(file, window, onCue), audio) }?.let { LocatedCue(audio, it) }
             } catch (error: IOException) {
                 if (Thread.currentThread().isInterrupted) throw InterruptedException()
                 null
@@ -60,18 +60,21 @@ internal object EmbeddedFlacCue {
 
         var binary: CueSheet? = null
         val fileSize = file.length
+        var remainingBlocks = 4096
         do {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            if (remainingBlocks-- == 0) return binary
             val header = file.block(4).int
             val size = header and 0xFFFFFF
             val end = file.position + size
+            if (header ushr 24 and 0x7F == 5) file.onCue?.invoke(audio)
             if (end > fileSize) return null
             try {
                 when (header ushr 24 and 0x7F) {
                     4 -> readComment(file, end, audio)?.let { return it }
                     // Header, then at most 255 tracks with at most 255 index points each.
                     5 -> if (binary == null && size in 396..(396 + 255 * (36 + 255 * 12))) {
-                        binary = readCuesheet(file.block(size), audio, sampleRate, totalSamples)
+                        if (file.reserveCue(size)) binary = readCuesheet(file.block(size), audio, sampleRate, totalSamples)
                     }
                 }
             } catch (_: IllegalArgumentException) {
@@ -95,17 +98,24 @@ internal object EmbeddedFlacCue {
         file.position += vendorSize
         val comments = length()
         require(comments >= 0 && comments <= (end - file.position) / Int.SIZE_BYTES)
-        repeat(comments) {
+        repeat(minOf(comments, file.commentsLeft)) {
+            file.commentsLeft--
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
             val size = length()
             require(size >= 0 && size <= end - file.position)
             val next = file.position + size
             val valueSize = size - cueTag.size
-            if (valueSize in 1..(1024 * 1024)) {
+            if (valueSize in 1..(1024 * 1024) || file.onCue != null && valueSize >= 0) {
                 val prefix = file.block(cueTag.size)
                 if (cueTag.indices.all { index ->
                         prefix.get(index).toInt().toChar().uppercaseChar() == cueTag[index].toInt().toChar()
                     }) {
+                    file.onCue?.invoke(audio)
+                    if (valueSize !in 1..(1024 * 1024)) {
+                        file.position = next
+                        return@repeat
+                    }
+                    if (!file.reserveCue(valueSize)) return null
                     val value = file.bytes(valueSize)
                     try {
                         return CueParser.readEmbedded(audio, value)
@@ -178,7 +188,16 @@ internal object EmbeddedFlacCue {
 
     // One small read usually covers STREAMINFO and the comment headers. A large picture
     // or unrelated tag is skipped by changing the logical offset, without reading its body.
-    private class Metadata(private val file: FileChannel, private val window: ByteBuffer) {
+    private class Metadata(private val file: FileChannel, private val window: ByteBuffer, val onCue: ((Path) -> Unit)?) {
+        // Budgets belong to one file, even when the scanner is reused across the library.
+        var commentsLeft = 65_536
+        private var cueBytesLeft = 4 * 1024 * 1024
+        fun reserveCue(size: Int): Boolean {
+            if (size > cueBytesLeft) return false
+            cueBytesLeft -= size
+            return true
+        }
+
         val length = file.size()
         var position = 0L
         private var start = 0L
@@ -190,7 +209,7 @@ internal object EmbeddedFlacCue {
         private fun readFully(buffer: ByteBuffer) {
             while (buffer.hasRemaining()) {
                 if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                if (file.read(buffer, position + buffer.position()) < 0) throw IOException("FLAC 元数据不完整")
+                if (file.read(buffer, position + buffer.position()) <= 0) throw IOException("FLAC 元数据不完整")
             }
             buffer.flip()
         }

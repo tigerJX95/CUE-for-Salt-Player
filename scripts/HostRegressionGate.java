@@ -64,6 +64,16 @@ public class HostRegressionGate {
         Class<?> properties=publish.getParameterTypes()[1];
         Constructor<?> create=properties.getConstructors()[0];
         var cover=folder.resolve("cover.jpg").toFile();
+        Method status=binding.getMethod("coverStatus",Object.class);
+        var defaultCover=folder.resolve("ic_track_cover_default.png").toFile();
+        Object initial=create.newInstance("Disc",new String[]{"Original"},"Album",new String[]{"Band"},new String[]{""},0,0,defaultCover);
+        require("默认图".equals(status.invoke(media,initial)), "Missing default JMTC cover diagnosis");
+        Object pending=create.newInstance("Disc",new String[]{"Original"},"Album",new String[]{"Band"},new String[]{""},0,0,cover);
+        require("文件不可用".equals(status.invoke(media,pending)), "Nonexistent JMTC cover must be reported");
+        require(javax.imageio.ImageIO.write(new java.awt.image.BufferedImage(8,8,java.awt.image.BufferedImage.TYPE_INT_RGB),
+            "jpg",cover),"Missing JPEG test writer");
+        require("文件就绪".equals(status.invoke(media,pending)), "Late JMTC cover file not detected");
+        System.out.println("PASS Windows default, missing and late cover file in native media properties");
         Method apply=binding.getMethod("applyTrack",Object.class,String.class,type("spw.cue.CueTrack"));
         Field title=(Field)field(media,"title"), artists=(Field)field(media,"artists");
         Field file=Arrays.stream(properties.getFields()).filter(f->f.getType()==java.io.File.class).findFirst().orElseThrow();
@@ -176,7 +186,7 @@ public class HostRegressionGate {
             sequenceType.getMethod("select",String.class,long.class,boolean.class).invoke(sequence,"album",10_000L,true);
             for (String mode:List.of("CircleEnd","Random","RepeatOne","Circle")) {
                 boolean loops=mode.equals("Circle");
-                Object call=frame.newInstance(hooks,site,null,new Object[0]);
+                Object call=frame.newInstance(hooks,site,null,new Object[finish.getParameterCount()]);
                 require(successor.invoke(sequenceCompanion,mode).equals(loops),"Only album list loop should own the final disc's next item: "+mode);
                 intercept.invoke(albumEnd,call,callback(f0.getName(),a->advance.invoke(sequenceCompanion,mode)!=null));
                 require(frameType.getMethod("isOriginalSkipped").invoke(call).equals(loops),
@@ -201,7 +211,7 @@ public class HostRegressionGate {
             .newInstance(1,start,original);
         Object hooks=hookRegistrar(folder);
         // With the native playback flag the callback must prepare per-row metadata before delegating.
-        Object call=frame.newInstance(hooks,site,null,new Object[]{groups,source,expectedArtist!=null});
+        Object call=frame.newInstance(hooks,site,null,trackClick(start,groups,source,expectedArtist!=null));
         Method before=page.getClass().getDeclaredMethod("beforeOrderedStart",
             type("com.xuncorp.spw.workshop.api.hook.MethodHookParam"));
         before.setAccessible(true);
@@ -234,6 +244,22 @@ public class HostRegressionGate {
         Object b=media.newInstance("b","b","b","b","b",Path.of("b.wav").toAbsolutePath().toString());
         Object replacement=media.newInstance("b","b","b","b","b",Path.of("replacement.wav").toAbsolutePath().toString());
         List<Object> rows=new ArrayList<>(List.of(wrap.newInstance(0,a),wrap.newInstance(1,b)));
+        // Two different queue entries can point at the very same media item.
+        var duplicate=wrap.newInstance(2,a);
+        var ordinaryOrder=List.of(rows.get(0),rows.get(1),duplicate);
+        var randomOrder=List.of(duplicate,rows.get(0),rows.get(1));
+        Object randomMode=Arrays.stream(make.getParameterTypes()[0].getEnumConstants())
+            .filter(e->((Enum<?>)e).name().equals("Random")).findFirst().orElseThrow();
+        Object queued=make.newInstance(randomMode,ordinaryOrder,2,randomOrder,0,true);
+        List<?> access=(List<?>)field(queue,"fields");
+        var originalItems=(List<?>)((Method)access.get(1)).invoke(queued);
+        var randomItems=(List<?>)((Method)access.get(3)).invoke(queued);
+        require(((Method)access.get(0)).invoke(queued)==randomMode && ((Method)access.get(5)).invoke(queued).equals(true) &&
+            originalItems.get((int)((Method)access.get(2)).invoke(queued))==duplicate &&
+            randomItems.get((int)((Method)access.get(4)).invoke(queued))==duplicate &&
+            originalItems.get(0)!=duplicate && ((Method)field(queue,"entry")).invoke(duplicate)==a,
+            "Queue cursors must select the same entry when the source repeats");
+        System.out.println("PASS original and random cursors select the same duplicate entry on one queue snapshot");
         Object original=make.newInstance(mode,rows,0,List.of(),0,false);
         Object snapshot=queue.getClass().getMethod("snapshot",Object.class).invoke(queue,original);
         Method rebuild=queue.getClass().getMethod("snapshot",Object.class,snapshot.getClass());
@@ -247,6 +273,74 @@ public class HostRegressionGate {
             require(!snapshot.equals(rebuild.invoke(queue,next,snapshot)),"Stale queue after reorder, path change or removal");
             require(Boolean.FALSE.equals(exact.invoke(queue,next,List.of(a,b))),"Prepared queue ignored a different host item");
         }
+        Method matches=queue.getClass().getMethod("matchesState",Object.class,snapshot.getClass());
+        List<?> initial=(List<?>)field(snapshot,"sources");
+        Object middle=make.newInstance(mode,List.of(wrap.newInstance(0,a),wrap.newInstance(1,replacement),
+            wrap.newInstance(2,b)),0,List.of(),0,false);
+        Object extended=rebuild.invoke(queue,middle,snapshot);
+        List<?> after=(List<?>)field(extended,"sources");
+        require(initial.get(0)==after.get(0) && field(initial.get(1),"audio")==field(after.get(2),"audio") &&
+            field(after.get(2),"index").equals(2),"Shifted tail must retain its decoded path but receive a new index");
+        Object removed=rebuild.invoke(queue,original,extended);
+        require(removed.equals(snapshot) && field(((List<?>)field(removed,"sources")).get(1),"index").equals(1),
+            "Removing a middle source failed to restore the original queue");
+        System.out.println("PASS insert and remove update indices without reparsing the unchanged tail");
+
+        // Move the last song to the front and back. The two other immutable items must
+        // keep their decoded paths, with positions matching a full host decode.
+        var dragged=make.newInstance(mode,List.of(wrap.newInstance(0,b),wrap.newInstance(1,a),
+            wrap.newInstance(2,replacement)),1,List.of(),0,false);
+        Object front=rebuild.invoke(queue,dragged,extended);
+        List<?> frontRows=(List<?>)field(front,"sources");
+        require(front.equals(rebuild.invoke(queue,dragged,null)), "Moving a song to the front changed the wrong file");
+        for (int i=0;i<2;i++) {
+            require(field(frontRows.get(i+1),"audio")==field(after.get(i),"audio") &&
+                    field(frontRows.get(i+1),"index").equals(i+1),"Shifted row did not retain its own path");
+        }
+        Object back=rebuild.invoke(queue,middle,front);
+        List<?> backRows=(List<?>)field(back,"sources");
+        require(back.equals(extended) && field(backRows.get(0),"audio")==field(frontRows.get(1),"audio") &&
+                field(backRows.get(1),"audio")==field(frontRows.get(2),"audio"),
+                "Moving a song back lost the neighboring paths");
+        require(Boolean.FALSE.equals(exact.invoke(queue,dragged,field(extended,"items"))),
+                "Reordered playback must invalidate the old prepared order");
+        System.out.println("PASS moving a song in either direction preserves shifted media and updates all indices");
+
+        // Compare the incremental and cold paths, including duplicate IDs, empty queues and reused rows.
+        var random=new Random(1502L);
+        Object clone=media.newInstance("a","a","a","a","a",Path.of("a.wav").toAbsolutePath().toString());
+        List<Object> choices=List.of(a,b,replacement,clone);
+        Object last=snapshot;
+        for(int turn=0;turn<400;turn++) {
+            List<Object> changed=new ArrayList<>();
+            int size=random.nextInt(16);
+            for(int i=0;i<size;i++) changed.add(wrap.newInstance(i,choices.get(random.nextInt(choices.size()))));
+            Object next=make.newInstance(mode,changed,0,List.of(),0,false);
+            Object cold=rebuild.invoke(queue,next,null);
+            Object warm=rebuild.invoke(queue,next,last);
+            require(cold.equals(warm),"Incremental queue diverged from cold decoding");
+            require(matches.invoke(queue,next,last).equals(cold.equals(last)) &&
+                Boolean.TRUE.equals(matches.invoke(queue,next,warm)),"Queue equality diverged from full decoding");
+            List<?> fresh=(List<?>)field(cold,"items"), cached=(List<?>)field(warm,"items");
+            for(int i=0;i<size;i++) require(fresh.get(i)==cached.get(i),"New media was replaced by an equal old instance");
+            last=warm;
+        }
+        System.out.println("PASS 400 host queue edits retain exact media identities and cold snapshot equivalence");
+        var current=type("spw.cue.HostCurrentPlayback").getConstructor().newInstance();
+        Method audio=current.getClass().getMethod("audioPath",Object.class);
+        Object before=audio.invoke(current,b);
+        require(before==audio.invoke(current,b),"Progress callbacks must reuse the same decoded location");
+        require(Path.of("replacement.wav").toAbsolutePath().equals(audio.invoke(current,replacement)),
+            "Changing the file under a reused ID must invalidate the monitor path");
+        require(before.equals(audio.invoke(current,b)), "Switching back lost the old path");
+        System.out.println("PASS playback path reuse and same-ID file replacement on host media");
+        // Supply the cursor explicitly: no native playback controller in the headless host archive.
+        Method locate=queue.getClass().getMethod("currentSourceIndex",snapshot.getClass(),Object.class,Integer.class);
+        require(locate.invoke(queue,snapshot,replacement,1)==null, "Stale ID matched an unrelated file");
+        require(locate.invoke(queue,snapshot,b,1).equals(1),"Current media did not match the expected source");
+        require(locate.invoke(queue,snapshot,b,0).equals(1),"Outdated cursor hid a matching source");
+        require(locate.invoke(queue,extended,replacement,2).equals(1),"Replacement file must win over a duplicate ID");
+        System.out.println("PASS stale local media IDs do not advance from the wrong physical track");
         System.out.println("PASS queue snapshot reuse checks all media in order and rejects a changed scope");
     }
 
@@ -503,7 +597,9 @@ public class HostRegressionGate {
             .invoke(null,oldAnchor,snapshots.getMethod("structuralEqualityPolicy").invoke(null));
         Method builder=(Method)target.getClass().getMethod("getListBuilder").invoke(target);
         Object[] args=new Object[builder.getParameterCount()];
-        args[5]=selector;args[10]=popup;args[11]=anchorSlot;
+        int popupSlot=Arrays.asList(builder.getParameterTypes()).indexOf(type("com.moriafly.salt.ui.popup.PopupState"));
+        require(popupSlot>0,"Missing track popup state");
+        args[selectorIndex(builder,selector)]=selector;args[popupSlot]=popup;args[popupSlot+1]=anchorSlot;
         Method request=selectionType.getMethod("cueMenuRequest",Method.class,Object[].class,Object.class);
         require(request.invoke(selection,builder,args,selector)==null,"An unregistered menu hook must not replace the CUE popup");
 
@@ -593,7 +689,7 @@ public class HostRegressionGate {
                 write.invoke(state,Set.of(normal));
                 anchor.invoke(state,index.invoke(rows,normal));
                 press.invoke(range,state,cue,true);
-                require(read.invoke(state).equals(expected),"Ordinary to CUE selection lost rows or included headings");
+                require(read.invoke(state).equals(expected),"Ordinary to CUE selection lost rows or included headings: "+ids+" expected="+expected+" actual="+read.invoke(state));
                 write.invoke(state,Set.of());
                 press.invoke(range,state,cue,false);
                 nativeRange.invoke(null,normal,nativeKeys,state,mode);
@@ -758,7 +854,7 @@ public class HostRegressionGate {
                     if(builderTypes[i]==boolean.class)args[i]=false;
                 }
                 args[0]=rows;
-                args[5]=selector;
+                if(selector!=null) attachSongSelector(builder,args,selector);
                 args[args.length-1]=scope;
                 Object call=frame.newInstance(hooks,site,null,args);
                 page.getClass().getMethod("beforeList",type("com.xuncorp.spw.workshop.api.hook.MethodHookParam")).invoke(page,call);
@@ -953,7 +1049,7 @@ public class HostRegressionGate {
             for (Object groups:List.of(projection,field(projection,"renderingGroups"))) {
                 SongsSink.INSTANCE.starts.clear();
                 SongsSink.INSTANCE.positions.clear();
-                Object call=frame.newInstance(hooks,site,null,new Object[]{groups,flac,false});
+                Object call=frame.newInstance(hooks,site,null,trackClick(start,groups,flac,false));
                 before.invoke(page,call);
                 require(Boolean.TRUE.equals(frameType.getMethod("isOriginalSkipped").invoke(call)),
                     "The physical-only list must not replace the mixed Songs queue when a FLAC is clicked");
@@ -1245,6 +1341,30 @@ public class HostRegressionGate {
         System.out.println("PASS Songs locate follows remeasured rows by key after list changes");
     }
 
+    static Object[] trackClick(Method start,Object groups,Object track,boolean add) {
+        Class<?>[] types=start.getParameterTypes();
+        require(types.length==3 && types[0]==List.class,"Unexpected track click callback");
+        if(types[1]==boolean.class && types[2].isInstance(track)) return new Object[]{groups,add,track};
+        require(types[1].isInstance(track) && types[2]==boolean.class,"Invalid track/flag order");
+        return new Object[]{groups,track,add};
+    }
+
+    static void attachSongSelector(Method builder,Object[] args,Object selector) throws Exception {
+        args[selectorIndex(builder,selector)]=selector;
+        // New Alpha makes ordinary rows keyboard-selectable only when a row action is supplied.
+        if (args.length==19) {
+            require(builder.getParameterTypes()[2]==type("kotlin.jvm.functions.Function1"),"Missing native row action");
+            args[2]=function("kotlin.jvm.functions.Function1",null);
+        }
+    }
+
+    static int selectorIndex(Method builder,Object selector) {
+        var parameters=builder.getParameterTypes();
+        var matches=java.util.stream.IntStream.range(0,parameters.length).filter(i->parameters[i].isInstance(selector)).toArray();
+        require(matches.length==1,"Expected one native list selector");
+        return matches[0];
+    }
+
     static List<?> verifyListRows(Object hooks,Object target,Object page,Object groups,int expected) throws Exception {
         return verifyListRows(hooks,target,page,groups,expected,null);
     }
@@ -1270,7 +1390,7 @@ public class HostRegressionGate {
             if(types[i]==boolean.class)args[i]=false;
         }
         args[0]=groups;
-        args[5]=selector;
+        if(selector!=null) attachSongSelector(builder,args,selector);
         args[args.length-1]=java.lang.reflect.Proxy.newProxyInstance(loader,new Class<?>[]{scope},(proxy,method,values)->{
             if(method.equals(batch))sizes.add((Integer)values[0]);
             if(method.getReturnType()==void.class)rows.add(record.newInstance(method,values.clone()));
@@ -1437,7 +1557,7 @@ public class HostRegressionGate {
                 var handle=MethodHandles.privateLookupIn(method.getDeclaringClass(),MethodHandles.lookup()).unreflect(method);
                 Object site=frame.getParameterTypes()[1].getConstructor(int.class,Method.class,MethodHandle.class).newInstance(71,method,handle);
                 Object[] args=clicked==null ? new Object[]{list,Arrays.stream(method.getParameterTypes()[1].getEnumConstants())
-                    .filter(v->((Enum<?>)v).name().equals("Random")).findFirst().orElseThrow()} : new Object[]{list,clicked,false};
+                    .filter(v->((Enum<?>)v).name().equals("Random")).findFirst().orElseThrow()} : trackClick(method,list,clicked,false);
                 Object call=frame.newInstance(hooks,site,null,args);
                 before.invoke(page,call);
                 return (boolean)frameType.getMethod("isOriginalSkipped").invoke(call);
@@ -2002,9 +2122,33 @@ public class HostRegressionGate {
 
     static void artistStateThroughHostFrame(Path folder,Object binding,Object target,Object page,List<?> originals,Object cueSource) throws Exception {
         Constructor<?> success=(Constructor<?>)field(binding,"success");
-        Object artist=success.getParameterTypes()[0].getConstructors()[0]
-            .newInstance("Artist",false,"",0L,0,"","",true,false);
+        Class<?> rawArtist=type("com.xuncorp.voxzen.data.entity.Artist");
+        Object identity=rawArtist.getConstructor(String.class,boolean.class,String.class,long.class,int.class,
+            String.class,String.class,boolean.class,boolean.class).newInstance("Artist",false,"",0L,0,"","",true,false);
+        Class<?> card=success.getParameterTypes()[0];
+        Object artist=card==rawArtist ? identity : card.getConstructor(rawArtist,long.class).newInstance(identity,1L);
         List<?> albums=List.of();
+        if (card!=rawArtist) {
+            Object search=binding.getClass().getMethod("getSearch").invoke(binding);
+            Method produce=(Method)search.getClass().getMethod("getProducer").invoke(search);
+            Constructor<?> init=produce.getDeclaringClass().getDeclaredConstructor(type("kotlin.coroutines.Continuation"));
+            init.setAccessible(true);
+            Object lambda=init.newInstance((Object)null);
+            Method getter=(Method)field(search,"artistWithTracks");
+            Class<?> with=getter.getReturnType();
+            List<?> corpus=List.of(cueSource);
+            Object artistTracks=with.getConstructor(rawArtist,List.class).newInstance(identity,corpus);
+            Object data=getter.getDeclaringClass().getConstructor(with,long.class).newInstance(artistTracks,1L);
+            Object input=type("kotlin.Pair").getConstructor(Object.class,Object.class).newInstance(data,albums);
+            ((Field)field(search,"tracks")).set(lambda,input);
+            ((Field)field(search,"query")).set(lambda,"sEcOnD");
+            produce.setAccessible(true);
+            Object result=produce.invoke(lambda,singleton("kotlin.Unit"));
+            require(success.getDeclaringClass().isInstance(result),"Missing artist state from native producer");
+            Object capture=search.getClass().getMethod("read",Object.class,Object.class).invoke(search,lambda,new Object());
+            require(field(capture,"tracks")==corpus && "sEcOnD".equals(field(capture,"query")),"Lost paired artist query");
+            System.out.println("PASS native paired artist search producer, full source list and debounced query");
+        }
         Object original=success.newInstance(artist,originals,false,2,albums,false);
         Class<?> flow=type("kotlinx.coroutines.flow.StateFlow");
         Object mutable=type("kotlinx.coroutines.flow.StateFlowKt").getMethod("MutableStateFlow",Object.class).invoke(null,original);
@@ -2203,6 +2347,10 @@ public class HostRegressionGate {
         String placeholder="未知艺术家";
         Object albumOnly=converter.invoke(null,track(audio,"album-only",placeholder,"胡伟立"));
         Object credited=converter.invoke(null,track(audio,"credited","Track Artist","Album Artist"));
+        require("Album".equals(playback.getMethod("albumTitle",Object.class).invoke(current,credited)) &&
+            "Album Artist".equals(albumArtist.invoke(current,credited)),
+            "Album artwork identity must use the album title and album artist, not the changing song artist");
+        System.out.println("PASS album artwork metadata independent of track and performer");
         Object unknown=converter.invoke(null,track(audio,"unknown","",""));
         String resolvedAlbum=(String)fallback.invoke(probe,sheet,audio,null,title.invoke(current,albumOnly),
             artist.invoke(current,albumOnly),albumArtist.invoke(current,albumOnly));
@@ -2330,6 +2478,209 @@ public class HostRegressionGate {
         System.out.println("PASS album actions wrap only the first visible native disc heading, with an unnumbered fallback");
     }
 
+    static void verifyAlbumNote(Object catalog,Object cover,Method body,boolean grid) throws Exception {
+        Method discover=Arrays.stream(cover.getClass().getMethods()).filter(m ->
+            m.getName().startsWith("albumNoteSite") && Arrays.equals(m.getParameterTypes(),new Class<?>[]{Method.class}))
+            .findFirst().orElseThrow();
+        Object pair=discover.invoke(cover,body);
+        boolean alpha=Arrays.stream(type("com.xuncorp.voxzen.image.AudioCoverImageKt").getMethods())
+            .anyMatch(m->m.getName().equals("shouldShowCoverPlaceholder"));
+        if(!alpha) {
+            require(pair==null,"Legacy host should keep its original image hook");
+            return;
+        }
+        Class<?> caller=(Class<?>)pair.getClass().getMethod("getFirst").invoke(pair);
+        Method icon=(Method)pair.getClass().getMethod("getSecond").invoke(pair);
+        String marker=grid?"(AlbumCover.kt:":"(AlbumContentScreen.kt:";
+        try(var stream=caller.getResourceAsStream("/"+caller.getName().replace('.','/')+".class")){
+            require(new String(stream.readAllBytes(),java.nio.charset.StandardCharsets.ISO_8859_1).contains(marker),
+                "Icon caller must be specific to this album surface");
+        }
+        Class<?> composer=type("androidx.compose.runtime.Composer");
+        Object receiver=hookResolver(catalog);
+        Method resolve=Arrays.stream(receiver.getClass().getMethods())
+            .filter(m->Arrays.equals(m.getParameterTypes(),new Class<?>[]{String.class,String.class,String.class,List.class}))
+            .findFirst().orElseThrow();
+        Object site=resolve.invoke(receiver,icon.getDeclaringClass().getName(),icon.getName(),caller.getName(),
+            Arrays.stream(icon.getParameterTypes()).takeWhile(t->t!=composer).map(Class::getName).toList());
+        Method resolved=(Method)Arrays.stream(site.getClass().getMethods()).filter(m->m.getReturnType()==Method.class && m.getParameterCount()==0)
+            .findFirst().orElseThrow().invoke(site);
+        require(resolved.equals(icon),"Album placeholder callback must match the native SaltUI painter icon");
+        System.out.println("PASS "+(grid?"grid":"detail")+" dedicated album placeholder in real Workshop Compose resolver");
+    }
+
+    static void verifyArtistInitial(Object catalog,Object cover,Method entry) throws Exception {
+        Method locate=Arrays.stream(cover.getClass().getMethods()).filter(m ->
+            m.getName().startsWith("artistInitialSite") && Arrays.equals(m.getParameterTypes(),new Class<?>[]{Method.class}))
+            .findFirst().orElseThrow();
+        Method text=(Method)locate.invoke(cover,entry);
+        Method adapterMethod=Arrays.stream(cover.getClass().getMethods()).filter(m ->
+            m.getName().startsWith("portraitAdapter") && Arrays.equals(m.getParameterTypes(),new Class<?>[]{Method.class}))
+            .findFirst().orElseThrow();
+        Object adapter=adapterMethod.invoke(cover,entry);
+        boolean alpha=Arrays.stream(type("com.xuncorp.voxzen.image.AudioCoverImageKt").getMethods())
+            .anyMatch(m->m.getName().equals("shouldShowCoverPlaceholder"));
+        if(!alpha) {
+            require(text==null,"1.20 should keep its image-level portrait hook");
+            require(adapter==null,"Legacy artist images must not use Alpha cover models");
+            return;
+        }
+        Class<?> composer=type("androidx.compose.runtime.Composer");
+        Object receiver=hookResolver(catalog);
+        Method resolve=Arrays.stream(receiver.getClass().getMethods())
+            .filter(m->Arrays.equals(m.getParameterTypes(),new Class<?>[]{String.class,String.class,String.class,List.class}))
+            .findFirst().orElseThrow();
+        Class<?> caller=entry.getDeclaringClass();
+        require(caller.getName().equals(field(cover,"artistCaller")),"Artist caller mismatch");
+        var parameters=Arrays.stream(text.getParameterTypes()).takeWhile(t->t!=composer).map(Class::getName).toList();
+        require(parameters.size()==17,"Artist placeholder must pass 17 arguments");
+        Object site=resolve.invoke(receiver,text.getDeclaringClass().getName(),text.getName(),caller.getName(),parameters);
+        Method resolved=(Method)Arrays.stream(site.getClass().getMethods()).filter(m->m.getReturnType()==Method.class && m.getParameterCount()==0)
+            .findFirst().orElseThrow().invoke(site);
+        require(resolved.equals(text),"Native artist initial text binding mismatch");
+        System.out.println("PASS artist initial Text, native default flags and dedicated Workshop caller");
+        require(adapter!=null,"Missing outer artist image adapter");
+        List<?> owners=(List<?>)catalog.getClass().getMethod("callersOf",Method.class).invoke(catalog,entry);
+        boolean listBound=false;
+        for(Object o:owners) {
+            Class<?> owner=(Class<?>)o;
+            if(owner==caller)continue;
+            Object entrySite=resolve.invoke(receiver,caller.getName(),entry.getName(),owner.getName(),
+                Arrays.stream(entry.getParameterTypes()).takeWhile(t->t!=composer).map(Class::getName).toList());
+            Method bound=(Method)Arrays.stream(entrySite.getClass().getMethods()).filter(m->m.getReturnType()==Method.class && m.getParameterCount()==0)
+                .findFirst().orElseThrow().invoke(entrySite);
+            require(bound.equals(entry),"Wrong ArtistCoverImage binding");
+            try(var stream=owner.getResourceAsStream("/"+owner.getName().replace('.','/')+".class")){
+                listBound |= new String(stream.readAllBytes(),java.nio.charset.StandardCharsets.ISO_8859_1).contains("(ArtistItem.kt:");
+            }
+        }
+        require(listBound,"Missed the artist list item");
+        Object modelFactory=field(adapter,"model");
+        Class<?> artist=type("com.xuncorp.voxzen.data.entity.Artist");
+        Object raw=artist.getConstructor(String.class,boolean.class,String.class,long.class,int.class,
+            String.class,String.class,boolean.class,boolean.class).newInstance("Artist",false,"",123L,5,"","",true,false);
+        Object wrapper=entry.getParameterTypes()[0].getConstructor(artist,long.class).newInstance(raw,456L);
+        Object model=type("kotlin.jvm.functions.Function2").getMethod("invoke",Object.class,Object.class)
+            .invoke(modelFactory,wrapper,raw);
+        Class<?> coverModel=type("com.xuncorp.voxzen.image.AudioCover");
+        require(coverModel.isInstance(model) && "Artist".equals(coverModel.getMethod("getKind").invoke(model).toString())
+            && (int)coverModel.getMethod("getCoverRevision").invoke(model)==5
+            && (long)coverModel.getMethod("component2").invoke(model)==123L
+            && (long)coverModel.getMethod("component3").invoke(model)==456L,"Lost artist cover provenance");
+        Method size=(Method)field(adapter,"size");
+        require(size.invoke(null,60,60)!=null,"Native portrait size unavailable");
+        System.out.println("PASS ArtistItem -> ArtistCoverImage, native sizing and cover metadata");
+    }
+
+    static void verifyAlbumEntities(Object catalog, Object cover, Method body) throws Exception {
+        Class<?> album=type("com.xuncorp.voxzen.data.entity.Album");
+        Class<?> artist=type("com.xuncorp.voxzen.data.entity.Artist");
+        Object rawAlbum=album.getConstructor(String.class,String.class,String.class,long.class,int.class,
+            int.class,String.class,boolean.class,int.class).newInstance("Two discs","Demo","demo.wav",901L,7,2013,"",true,2);
+        Object rawArtist=artist.getConstructor(String.class,boolean.class,String.class,long.class,int.class,
+            String.class,String.class,boolean.class,boolean.class).newInstance("Demo",true,"",11L,2,"","",true,false);
+        Object factory=type("spw.cue.CatalogEntityBinding").getField("Companion").get(null);
+        Object ui=cover.getClass().getField("Companion").get(null);
+        for (boolean grid:List.of(true,false)) {
+            String marker=grid?"AlbumCover (AlbumCover.kt:":"ArtistCoverImage (ArtistCoverImage.kt:";
+            Class<?> owner=type((String)field(cover,grid?"gridCaller":"artistCaller"));
+            Method entry=(Method)ui.getClass().getMethod("catalogEntry",Class.class,String.class,List.class)
+                .invoke(ui,owner,marker,grid?List.of(boolean.class):List.of());
+            if(grid) verifyAlbumNote(catalog,cover,entry,true);
+            else verifyArtistInitial(catalog,cover,entry);
+            Class<?> model=entry.getParameterTypes()[0];
+            Class<?> entity=grid?album:artist;
+            Object data=grid?rawAlbum:rawArtist;
+            Object binding=factory.getClass().getMethod("resolve",Class.class,Class.class).invoke(factory,model,entity);
+            Object instance=model==entity?data:model.getConstructor(entity,long.class).newInstance(data,785L);
+            require(binding.getClass().getMethod("read",Object.class).invoke(binding,instance)==data,"Lost cover metadata");
+            List<?> callers=(List<?>)catalog.getClass().getMethod("callersOf",Method.class).invoke(catalog,entry);
+            require(!callers.isEmpty(),"Missing catalog context callers");
+            for(Object caller:callers) catalog.getClass().getMethod("requireSingleCall",Class.class,Method.class).invoke(catalog,caller,entry);
+            System.out.println("PASS "+(grid?"album card":"artist portrait")+" context, entity and "+callers.size()+" call sites");
+        }
+        Object companion=type("spw.cue.AlbumHeaderStatistics").getField("Companion").get(null);
+        Object stats=companion.getClass().getMethod("create",Method.class).invoke(companion,body);
+        Constructor<?> init=(Constructor<?>)field(stats,"stateConstructor");
+        List<?> readers=(List<?>)field(stats,"stateReaders");
+        Class<?> model=init.getParameterTypes()[0];
+        Object before=model==album?rawAlbum:model.getConstructor(album,long.class).newInstance(rawAlbum,785L);
+        List<?> groups=new ArrayList<>();
+        Object state=init.newInstance(before,groups,true,6284000L);
+        Object display=stats.getClass().getMethod("stateWithCount",Object.class,int.class).invoke(stats,state,26);
+        Object after=((Method)readers.get(0)).invoke(display);
+        Object binding=field(stats,"binding");
+        Object updated=binding.getClass().getMethod("read",Object.class).invoke(binding,after);
+        require(album.getMethod("getTrackCount").invoke(rawAlbum).equals(2) &&
+            album.getMethod("getTrackCount").invoke(updated).equals(26),"Only the projected header should show 26 tracks");
+        for(String name:List.of("getTitle","getArtist","getCover","getCoverModifiedTime","getCoverRevision","getYear","getAbout","isFavorite"))
+            require(Objects.equals(album.getMethod(name).invoke(rawAlbum),album.getMethod(name).invoke(updated)),"Changed "+name);
+        require(((Method)readers.get(1)).invoke(display)==groups && ((Method)readers.get(2)).invoke(display).equals(true)
+            && ((Method)readers.get(3)).invoke(display).equals(6284000L),"Lost header groups or duration");
+        if (model!=album) require(after.equals(model.getConstructor(album,long.class).newInstance(updated,785L)),
+            "Lost cover wrapper metadata");
+        System.out.println("PASS raw album 2 -> display 26 without changing cover metadata or original state");
+    }
+
+    static void verifyArtistCredits(Object catalog, Object artist, Object search, Object song, Object page, Path folder) throws Exception {
+        if (!Boolean.TRUE.equals(search.getClass().getMethod("getByResult").invoke(search))) return;
+        Class<?> owner=((Method)artist.getClass().getMethod("getStateGetter").invoke(artist)).getDeclaringClass();
+        Class<?> binding=type("spw.cue.ArtistCreditBinding");
+        Object companion=binding.getField("Companion").get(null);
+        Object target=companion.getClass().getMethod("resolve",Class.class).invoke(companion,owner);
+        Class<?> panelClass=type("spw.cue.ArtistListPanel");
+        Object panel=panelClass.getConstructor().newInstance();
+        Method getter=(Method)panelClass.getMethod("getGetter").invoke(panel);
+        verifyHookRegistration(catalog,getter);
+        Object mode=((Field)field(panel,"sort")).getType().getEnumConstants()[0];
+        Method build=panelClass.getMethod("build",List.class,Object.class,String.class);
+        Method entries=panelClass.getMethod("entries",Object.class,song.getClass());
+        Method count=panelClass.getMethod("count",Object.class);
+        Path dir=Files.createDirectory(folder.resolve("artist-credit"));
+        List<Object> sources=new ArrayList<>();
+        Constructor<?> entry=type("spw.cue.CueSongSource").getConstructor(Object.class,String.class,Path.class);
+        for (int disc=1;disc<=3;disc++) {
+            String base="Test CD"+disc;
+            Path wav=Files.createFile(dir.resolve(base+".wav"));
+            Files.writeString(dir.resolve(base+".cue"),"PERFORMER \"Sample Artist\"\nTITLE \"Test\"\nFILE \""+base+
+                ".wav\" WAVE\n TRACK 01 AUDIO\n  TITLE \"Repeated title\"\n  INDEX 01 00:00:00\n"+
+                " TRACK 02 AUDIO\n  TITLE \"Other\"\n  PERFORMER \""+(disc==3?"Another":"Sample Artist")+"\"\n  INDEX 01 00:10:00\n");
+            sources.add(entry.newInstance(track(wav,base,"",""),base,wav));
+        }
+        Method scan=type("spw.cue.NativeArtistCreditsKt").getMethod("cueCreditIndex",List.class,Set.class,
+            type("kotlin.jvm.functions.Function1"),type("kotlin.jvm.functions.Function0"));
+        Map<?,?> index=(Map<?,?>)scan.invoke(null,sources,Set.of(),function("kotlin.jvm.functions.Function1",30_000L),
+            function("kotlin.jvm.functions.Function0",true));
+        Object credit=index.get("sample artist");
+        require(index.size()==1 && credit!=null && ((List<?>)field(credit,"sources")).size()==2,"Uncredited or mixed disc was assigned incorrectly");
+        Method append=binding.getMethod("append",List.class,Map.class);
+        List<?> list=(List<?>)append.invoke(target,List.of(),index);
+        require(list.size()==1 && append.invoke(target,list,index)==list,"Duplicate artist record");
+        List<Object> existing=new ArrayList<>();
+        for(int i=1;i<=7;i++) existing.add(binding.getMethod("item",String.class).invoke(target,"Artist "+i));
+        Object loaded=build.invoke(panel,existing,mode,"");
+        List<?> nativeRows=(List<?>)entries.invoke(panel,loaded,song);
+        List<?> updated=(List<?>)append.invoke(target,nativeRows,index);
+        Object combined=panelClass.getMethod("regroup",Object.class,List.class,String.class).invoke(panel,loaded,updated,"");
+        require(count.invoke(panel,combined).equals(8) && count.invoke(panel,loaded).equals(7),"Loaded artist screen not merged");
+        require(count.invoke(panel,build.invoke(panel,updated,mode,"Sample")).equals(1),"Artist name search failed");
+        require(count.invoke(panel,build.invoke(panel,updated,mode,"absent")).equals(0),"Unrelated search leaked a credit");
+        Class<?> detailClass=type("spw.cue.CreditDetail");
+        Object detail=detailClass.getConstructors()[0].newInstance(target,song,credit,List.of(),"");
+        Object input=detailClass.getMethod("search",List.class,type("spw.cue.ArtistSongSearch")).invoke(detail,List.of(),null);
+        List<?> tracks=(List<?>)field(input,"tracks");
+        require(tracks.size()==2,"Missing a disc");
+        Object query=type("spw.cue.ArtistSongSearch").getConstructor(List.class,String.class).newInstance(tracks,"");
+        Object expanded=page.getClass().getMethod("projectArtistSearch",search.getClass(),query.getClass(),boolean.class,Set.class)
+            .invoke(page,search,query,true,Set.of());
+        require(displayed(song,field(expanded,"groups")).size()==4,"Cross-disc duplicate titles lost");
+        Object virtual=artist.getClass().getMethod("creditState",Object.class,detailClass,expanded.getClass())
+            .invoke(artist,new Object(),detail,expanded);
+        List<?> virtualGroups=(List<?>)artist.getClass().getMethod("groups",Object.class).invoke(artist,virtual);
+        require(displayed(song,virtualGroups).size()==4,"Missing native artist did not receive tracks");
+        System.out.println("PASS loaded artist page 7 to 8, host grouping and search, missing artist detail, mixed disc and duplicate titles");
+    }
+
     public static void main(String[] args) throws Exception {
         require(args.length==2,"Usage: HostRegressionGate.java PLUGIN_JAR HOST_ARCHIVE");
         Path plugin=Path.of(args[0]).toAbsolutePath(), host=Path.of(args[1]).toAbsolutePath();
@@ -2343,17 +2694,28 @@ public class HostRegressionGate {
                 "The gate requires the SaltUI menu provided by SPW 1.20.0");
             Object catalog=singleton("spw.cue.HostCatalog");
             catalog.getClass().getMethod("prepare").invoke(catalog);
+            Object ui=singleton("spw.cue.HostUiCompatibility");
+            Object selectedUi=ui.getClass().getMethod("requireBinding").invoke(ui);
+            Object dynamic=ui.getClass().getMethod("inspect",boolean.class).invoke(ui,false);
+            Object checked=dynamic.getClass().getMethod("getBinding").invoke(dynamic);
+            require(checked!=null, "Dynamic UI compatibility check failed: "+dynamic);
+            for (String key : List.of("getColumn","getBuilder")) {
+                Method read=selectedUi.getClass().getMethod(key);
+                require(read.invoke(selectedUi).equals(read.invoke(checked)),"UI binding mismatch: "+key);
+            }
+            System.out.println("PASS selected and dynamic UI bindings agree, profile="+
+                selectedUi.getClass().getMethod("getKnown").invoke(selectedUi));
             verifyNativeAlbumText(catalog);
             verifySaltUiBindings(plugin);
             nativeRowPalette();
             verifyQueueSnapshots();
-            for (String binding:List.of("HostCurrentPlayback","HostCueQueue","HostMiniSeekbar","HostMiniPlayerText",
+            for (String binding:List.of("HostCurrentPlayback","HostLyricsReload","HostCueQueue","HostMiniSeekbar","HostMiniPlayerText",
                     "PlaybackCoverFallback$HostArtwork","NativeMiniPlayerCue$HostAlbumRow")) {
                 Constructor<?> constructor=type("spw.cue."+binding).getDeclaredConstructor();
                 require(constructor.trySetAccessible(),"Host binding must be accessible: "+binding);
                 constructor.newInstance();
             }
-            System.out.println("PASS playback state, mini player progress and cover bindings");
+            System.out.println("PASS playback state, lyrics reload, mini player progress and cover bindings");
             Object album=resolve("spw.cue.AlbumHookTarget");
             require(album.getClass().getMethod("getCover").invoke(album)!=null,"Album cover binding missing");
             require(album.getClass().getMethod("getPlayback").invoke(album)!=null,"Album playback binding missing");
@@ -2361,7 +2723,14 @@ public class HostRegressionGate {
             Method image=(Method)cover.getClass().getMethod("getRender").invoke(cover);
             Class<?> coverOwner=type("com.xuncorp.voxzen.service.PlaybackService").getDeclaredField("imageBitmapOwner").getType();
             Class<?> playbackMonitor=type("com.xuncorp.voxzen.service.PlaybackMonitor");
-            Method publishCover=type(playbackMonitor.getName()+"Kt").getMethod("updateImageBitmap",playbackMonitor,coverOwner,String.class);
+            Class<?> serviceClass=type("com.xuncorp.voxzen.service.PlaybackService");
+            boolean tiered=Arrays.stream(serviceClass.getDeclaredFields()).noneMatch(f -> f.getName().equals("imageBitmapOwnerLock"));
+            if (tiered) require(serviceClass.getDeclaredField("imageDecodeMutex").getType().getName().equals("kotlinx.coroutines.sync.Mutex"),
+                "Missing decoder mutex on tiered cover pipeline");
+            Class<?> monitorKt=type(playbackMonitor.getName()+"Kt");
+            Method publishCover=tiered ?
+                monitorKt.getMethod("updateImageBitmap",playbackMonitor,coverOwner,String.class,boolean.class) :
+                monitorKt.getMethod("updateImageBitmap",playbackMonitor,coverOwner,String.class);
             require(publishCover.getReturnType()==void.class,"Cover transition needs the native void publication point");
             Class<?> info=type("org.jetbrains.skia.ImageInfo");
             Class<?> bitmap=type("org.jetbrains.skia.Bitmap");
@@ -2383,8 +2752,59 @@ public class HostRegressionGate {
                 bitmap.getMethod("readPixels",info,int.class,int.class,int.class).getReturnType()==byte[].class,
                 "Scaled JPEG codec bindings");
             System.out.println("PASS scaled external JPEG decoder bindings");
+            Object artworkPainter = singleton("spw.cue.HostPlaybackPainter");
+            Method draw = (Method)artworkPainter.getClass().getMethod("resolve").invoke(artworkPainter);
+            verifyHookRegistration(catalog,draw);
+            require(type("androidx.compose.ui.awt.ComposeWindow").getMethod("getRenderApi").getReturnType().isEnum(),
+                "The rendering backend must come from the actual Compose window");
+            System.out.println("PASS OpenGL playback painter resolution and real Workshop draw hook binding");
             verifyHookRegistration(catalog,publishCover);
             System.out.println("PASS playback cover notification accepts the Workshop hook");
+            // Isolated host archive. Exercise notification delivery without allocating a GPU image.
+            Object receiver=playbackMonitor.getField("INSTANCE").get(null);
+            if (tiered) publishCover.invoke(null,receiver,null,"cue-regression",false);
+            else publishCover.invoke(null,receiver,null,"cue-regression");
+            Object events=monitorKt.getMethod("getCoverContent",playbackMonitor).invoke(null,receiver);
+            List<?> replay=(List<?>)type("kotlinx.coroutines.flow.SharedFlow").getMethod("getReplayCache").invoke(events);
+            Object latest=replay.getLast();
+            require("cue-regression".equals(latest.getClass().getMethod("getSourceId").invoke(latest)) &&
+                latest.getClass().getMethod("getBitmap").invoke(latest)==null,"Empty cover event lost its source ID");
+            System.out.println("PASS native cover event replay preserves source identity on clear");
+            Object headerBinding=field(cover,"albumHeader");
+            require(headerBinding!=null,"Missing detail header binding");
+            Method headerEntry=(Method)field(headerBinding,"entry");
+            Method headerBody=(Method)field(headerBinding,"body");
+            verifyAlbumEntities(catalog,cover,headerBody);
+            verifyAlbumNote(catalog,cover,headerBody,false);
+            Method singleCall=catalog.getClass().getMethod("requireSingleCall",Class.class,Method.class);
+            singleCall.invoke(catalog,headerEntry.getDeclaringClass(),image);
+            singleCall.invoke(catalog,(Class<?>)field(headerBinding,"decorator"),headerEntry);
+            List<?> headerCode=(List<?>)catalog.getClass().getMethod("code",Method.class).invoke(catalog,headerBody);
+            Object defaults=type("spw.cue.NativeCoverFallback").getField("Companion").get(null);
+            int computed=(int)defaults.getClass().getMethod("coverDefaults",Object.class,Object.class)
+                .invoke(defaults,tiered?null:new Object(),new Object());
+            boolean foundMask=false;
+            for(int i=1;i<headerCode.size();i++) {
+                if(headerCode.get(i) instanceof InvokeInstruction call && call.name().stringValue().equals("AudioCoverImage")
+                    && headerCode.get(i-1) instanceof java.lang.classfile.instruction.ConstantInstruction constant) {
+                    require(Objects.equals(constant.constantValue(),computed),"Lost native album loader default flag");
+                    foundMask=true;
+                }
+            }
+            require(foundMask,"No album image call with a verified default mask");
+            System.out.println("PASS album detail header binding, two call sites and actual default mask "+computed);
+            if (tiered) {
+                Class<?> contentType=type("com.xuncorp.voxzen.service.PlaybackCoverContent");
+                var artworkCtor=type("spw.cue.PlaybackCoverFallback$HostArtwork").getDeclaredConstructor();
+                artworkCtor.setAccessible(true);
+                require(field(artworkCtor.newInstance(),"relay")!=null,"Alpha cover event stream not verified");
+                Method getKey=contentType.getMethod("getArtworkKey");
+                Object identityKey=getKey.invoke(latest);
+                Object linked=contentType.getConstructor(String.class,coverOwner,Object.class).newInstance("other-disc",null,identityKey);
+                require(getKey.invoke(linked)==identityKey && "other-disc".equals(contentType.getMethod("getSourceId").invoke(linked)),
+                    "Cross-disc key must be independent of source identity");
+                System.out.println("PASS Alpha artwork key and source ID, verified cover event stream");
+            }
             for(String name:List.of("gridCaller","artistCaller","songCaller")) {
                 String caller=(String)field(cover,name);
                 require(caller!=null,"Missing cover caller: "+name);
@@ -2470,6 +2890,7 @@ public class HostRegressionGate {
                 Object diagnostics=type("spw.cue.SongPageDiagnostics").getConstructor().newInstance();
                 Object page=ctor.newInstance(song,function("kotlin.jvm.functions.Function0",false),
                     function("kotlin.jvm.functions.Function0",true),diagnostics,null,function("kotlin.jvm.functions.Function2",null));
+                verifyArtistCredits(catalog,artist,search,song,page,folder);
                 verifyNativeMixedMenu(catalog,songSelection,folder);
                 verifyCtrlAWithHiddenWhole(catalog,song,page,source,normal,songSelection,folder);
                 wholeSongThroughHostFrame(Files.createDirectory(folder.resolve("whole-song-plugins")),song,page,source,originals,null);

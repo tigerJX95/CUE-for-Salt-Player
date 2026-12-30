@@ -29,6 +29,63 @@ import org.junit.rules.TemporaryFolder
 class CuePluginLifecycleTest {
     @get:Rule val folder = TemporaryFolder()
 
+    private fun checkStartup(version: String, channel: Channel, os: String) {
+        assertTrue(hasDesktopCueUi(os))
+        val host = Host(keyGranted = true)
+        val plugin = plugin(host, version, channel)
+        SwingUtilities.invokeAndWait {
+            try {
+                plugin.start()
+                plugin.start()
+                assertEquals(1, host.keys)
+                assertEquals(0, host.toasts)
+                assertTrue(PluginPermission.LIBRARY_READ in host.checked)
+                assertTrue(PluginPermission.CLASS_TRANSFORM !in host.checked)
+            } finally {
+                plugin.stop()
+            }
+            assertEquals(1, host.closedKeys)
+        }
+    }
+
+    @Test fun microsoftStoreStartup() = checkStartup("1.21.0", Channel.MS, "Windows 11")
+    @Test fun windowsSteamStartup() = checkStartup("1.21.0", Channel.Steam, "Windows 11")
+    @Test fun linuxSteamStartup() = checkStartup("1.21.0", Channel.Steam, "Linux")
+    @Test fun hostLabelsDoNotOverrideAvailableInterfaces() {
+        for (channel in Channel.values()) {
+            for (version in listOf("1.20.0", "1.21.1", "1.21.0-alpha", "future-build")) {
+                checkStartup(version, channel, "Windows 10")
+            }
+        }
+        assertTrue(!hasDesktopCueUi("unknown"))
+    }
+
+    @Test fun missingHostDrawingClassesLeaveOnlyTheShortcut() {
+        // The Workshop test class path intentionally has no player UI implementation.
+        val host = Host(keyGranted = true, allowNative = true)
+        val plugin = plugin(host, "future-build", Channel.MS)
+        SwingUtilities.invokeAndWait {
+            try {
+                plugin.start()
+                assertEquals(1, host.keys)
+                assertTrue(PluginPermission.CLASS_TRANSFORM in host.checked)
+                assertNull(HostUiCompatibility.verdict.binding)
+                assertTrue(HostUiCompatibility.verdict.report.contains("保留原生绘制"))
+                assertEquals(0, host.hookRequests)
+            } finally {
+                plugin.stop()
+            }
+        }
+    }
+
+    @Test fun ambiguousOrMissingUiOwnersAreRejected() {
+        for (names in listOf(emptyList(), listOf("first", "second"))) {
+            val error = runCatching { HostUiCompatibility.unique("TrackScreen", names) }.exceptionOrNull()
+            assertTrue(error is IllegalStateException)
+            assertTrue(error?.message.orEmpty().contains("TrackScreen 候选=${names.size}"))
+        }
+    }
+
     @Test fun deniedLibraryDoesNotDisableShortcutRegistration() {
         val host = Host(keyGranted = true)
         val plugin = plugin(host)
@@ -73,15 +130,14 @@ class CuePluginLifecycleTest {
         assertEquals(1, host.second.removed)
     }
 
-    @Test fun olderHostsDoNotRegisterIncompatibleUi() {
-        val host = Host(keyGranted = true)
-        val plugin = plugin(host, version = "1.19.3")
+    @Test fun incompatiblePermissionsNeverEnableHooksOrKeys() {
+        val host = Host(keyGranted = true, missingPermissionApi = true)
+        val plugin = plugin(host, "1.19.3", Channel.MS)
         SwingUtilities.invokeAndWait {
-            plugin.start()
-            plugin.stop()
+            try { plugin.start() } finally { plugin.stop() }
         }
         assertEquals(0, host.keys)
-        assertEquals(1, host.toasts)
+        assertTrue(PluginPermission.CLASS_TRANSFORM !in host.checked)
     }
 
     @Test fun suppliesNativeLyricsOnlyInTheSelectedLoadPhaseAndOnlyWhileEnabled() {
@@ -137,17 +193,20 @@ class CuePluginLifecycleTest {
         }
     }
 
-    private fun plugin(host: Host, version: String = "1.20.0"): CuePlugin {
+    private fun plugin(host: Host, version: String = "1.20.0", channel: Channel = Channel.Steam): CuePlugin {
         WorkshopApi.instance = host
         // The fallback can stay closed in a headless test.
-        return CuePlugin(PluginContext("spw.cue.support", "0.3.0-test5", "test.spmod", version, Channel.Steam))
+        return CuePlugin(PluginContext("spw.cue.support", "0.3.0-test5", "test.spmod", version, channel))
     }
 
     private class Host(
         private val keyGranted: Boolean,
         private val denyRegistration: Boolean = false,
+        private val allowNative: Boolean = false,
+        private val missingPermissionApi: Boolean = false,
         private val playbackQuery: (() -> Boolean)? = null
     ) : WorkshopApi {
+        val checked = java.util.concurrent.ConcurrentHashMap.newKeySet<PluginPermission>()
         var keys = 0
         var closedKeys = 0
         var toasts = 0
@@ -176,7 +235,11 @@ class CuePluginLifecycleTest {
                 }
             }
         override val library: WorkshopApi.Library get() = error("Unexpected library")
-        override val hookRegistrar: HookRegistrar get() = error("Unexpected Hook")
+        var hookRequests = 0
+        override val hookRegistrar: HookRegistrar get() {
+            hookRequests++
+            error("Unexpected Hook")
+        }
         override val manager = object : WorkshopApi.Manager {
             override val keyBindingManager = object : KeyBindingManager {
                 override fun register(
@@ -206,8 +269,15 @@ class CuePluginLifecycleTest {
                 return first
             }
 
-            override fun isPermissionGranted(permission: PluginPermission): Boolean =
-                permission == PluginPermission.KEY_BINDINGS && keyGranted
+            override fun isPermissionGranted(permission: PluginPermission): Boolean {
+                checked.add(permission)
+                if (missingPermissionApi) throw NoSuchMethodError("permission lookup unavailable")
+                return when (permission) {
+                    PluginPermission.KEY_BINDINGS -> keyGranted
+                    PluginPermission.LIBRARY_READ, PluginPermission.CLASS_TRANSFORM -> allowNative
+                    else -> false
+                }
+            }
         }
     }
 

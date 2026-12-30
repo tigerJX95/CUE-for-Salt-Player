@@ -4,7 +4,7 @@ package spw.cue
 internal object CueSessionTrace {
     private const val LIMIT = 60
     // Keep one event per category even if many later key presses roll the detail buffer.
-    enum class Mark { SELECTION_DROP, RECONCILE, REMOVE, IMPORT, RESTORE, FILE_END, SEGMENT_END, DELEGATED_END }
+    enum class Mark { SELECTION_DROP, RECONCILE, REMOVE, IMPORT, RESTORE, FILE_END, SEGMENT_END, DELEGATED_END, QUEUE_BUILD }
     private class Event(val line: String)
     private val events = ArrayDeque<Event>()
     private val latest = linkedMapOf<Mark, Event>()
@@ -24,6 +24,20 @@ internal object CueSessionTrace {
             latest.remove(mark)
             latest[mark] = entry
         }
+    }
+
+    private fun ms(ns: Long): String = "${ns / 1_000_000}.${ns / 100_000 % 10}ms"
+
+    fun queueDelegated(sources: Int, discoveryNs: Long) {
+        add("队列准备 · 音源=$sources CUE音源=0 · 识别=${ms(discoveryNs)} " +
+            "读取曲库=跳过 时长匹配=跳过 候选=跳过 · 原生播放", Mark.QUEUE_BUILD)
+    }
+
+    fun queueBuilt(sources: Int, cueFiles: Int, discoveryNs: Long, libraryNs: Long?,
+                   matchingNs: Long, candidatesNs: Long) {
+        add("队列准备 · 音源=$sources CUE音源=$cueFiles · 识别=${ms(discoveryNs)} " +
+            "读取曲库=${libraryNs?.let(::ms) ?: "跳过"} 时长匹配=${ms(matchingNs)} 候选=${ms(candidatesNs)}",
+            Mark.QUEUE_BUILD)
     }
 
     @Synchronized fun report(): String = buildString {

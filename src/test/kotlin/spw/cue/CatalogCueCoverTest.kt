@@ -100,6 +100,93 @@ class CatalogCueCoverTest {
         assertEquals(2, calls)
     }
 
+    @Test fun albumWithoutFolderImageUsesOnlyItsOwnVerifiedSourceId() {
+        val source = cue(temp.newFolder("Disc"))
+        val art = temp.newFile("embedded.png")
+        image(art, Color.CYAN)
+        val requests = mutableListOf<String>()
+        val lookup = CatalogCueCover(page = { _, _, _ -> listOf(item(source, "current")) },
+            embedded = { requests.add(it); art.readBytes() })
+        val query = CatalogCoverQuery("Album Artist", true, "Album")
+        assertNull(lookup.load(query.copy(album = "Another"), null) { true })
+        assertNull(lookup.load(query.copy(name = "Other"), null) { true })
+        assertEquals(Color.CYAN.rgb, lookup.load(query, null) { true }?.getRGB(0, 0))
+        assertEquals(listOf("current"), requests)
+    }
+
+    @Test fun noEmbeddedLookupForPlainTracksOrWhenFolderArtExists() {
+        val dir = temp.newFolder("Plain")
+        val file = dir.resolve("disc.wav").toPath()
+        val lookup = CatalogCueCover(page = { _, _, _ -> listOf(item(file, "first")) },
+            embedded = { error("unexpected library read") })
+        val query = CatalogCoverQuery("Album Artist", true, "Album")
+        assertNull(lookup.load(query, null) { true })
+        cue(dir)
+        image(dir.resolve("folder.png"), Color.GREEN)
+        assertEquals(Color.GREEN.rgb, lookup.load(query, null) { true }?.getRGB(0, 0))
+    }
+
+    @Test fun secondDiscCanSupplyEmbeddedArtAfterFirstMissAndStopsAtTwo() {
+        val files = (1..3).map { it.toString() to cue(temp.newFolder("Disc$it")) }
+        val art = temp.newFile("cover-data.png")
+        image(art, Color.RED)
+        val requests = mutableListOf<String>()
+        val lookup = CatalogCueCover(embedded = {
+            requests.add(it)
+            if (it == "1") throw java.util.concurrent.TimeoutException()
+            if (it == "2") art.readBytes() else null
+        })
+        assertEquals(Color.RED.rgb, lookup.albumFallback(files) { true }?.getRGB(0, 0))
+        assertEquals(listOf("1", "2"), requests)
+        val misses = CatalogCueCover(embedded = { requests.add(it); null })
+        assertNull(misses.albumFallback(files) { true })
+        assertThrows(InterruptedException::class.java) { misses.albumFallback(files) { false } }
+        assertEquals(listOf("1", "2", "1", "2"), requests)
+    }
+
+    @Test fun artistPortraitNeedsTheFullNameAndPreservesAlbumArtistRole() {
+        val dir = temp.newFolder("Portrait")
+        val audio = cue(dir)
+        image(dir.resolve("folder.png"), Color.GREEN)
+        val lookup = lookup(listOf(item(audio, "1").copy(artist = "邓紫棋 / Guest", albumArtist = "Various")))
+        assertNull(lookup.loadPortrait(CatalogCoverQuery("邓", false)) { true })
+        assertNull(lookup.loadPortrait(CatalogCoverQuery("邓丽君", false)) { true })
+        assertNull(lookup.loadPortrait(CatalogCoverQuery("邓紫棋", true)) { true })
+        assertNull(lookup.loadPortrait(CatalogCoverQuery("Various", false)) { true })
+        assertNotNull(lookup.loadPortrait(CatalogCoverQuery("邓紫棋", false)) { true })
+        assertNotNull(lookup.loadPortrait(CatalogCoverQuery("Various", true)) { true })
+    }
+
+    @Test fun portraitWithBlankAlbumCreditCanUseMatchedTrackCoverById() {
+        val audio = cue(temp.newFolder("PortraitEmbedded"))
+        val art = temp.newFile("embedded-portrait.png")
+        image(art, Color.BLUE)
+        val calls = mutableListOf<String>()
+        val lookup = CatalogCueCover(page = { _, _, _ ->
+            listOf(item(audio, "disc").copy(albumArtist = "", artist = "邓紫棋"))
+        }, embedded = { calls.add(it); art.readBytes() })
+        assertNull(lookup.loadPortrait(CatalogCoverQuery("邓紫棋", true, "Album")) { true })
+        assertNull(lookup.loadPortrait(CatalogCoverQuery("", false)) { true })
+        assertEquals(Color.BLUE.rgb, lookup.loadPortrait(CatalogCoverQuery("邓紫棋", true)) { true }?.getRGB(0, 0))
+        assertEquals(listOf("disc"), calls)
+    }
+
+    @Test fun portraitPrefersLaterDirectoryArtAndExcludesPlainSongs() {
+        val folder = temp.newFolder("OtherRelease")
+        val first = cue(temp.newFolder("FirstRelease"))
+        val second = cue(folder)
+        image(folder.resolve("folder.png"), Color.CYAN)
+        val plain = temp.newFolder("NoCue")
+        image(plain.resolve("folder.png"), Color.RED)
+        val lookup = CatalogCueCover(page = { _, _, _ -> listOf(
+            item(plain.resolve("other.wav").toPath(), "plain").copy(artist = "Plain"),
+            item(first, "1"), item(second, "2").copy(album = "B")
+        ) }, embedded = { error("unnecessary cover request") })
+        assertNull(lookup.loadPortrait(CatalogCoverQuery("Plain", false)) { true })
+        assertEquals(Color.CYAN.rgb, lookup.loadPortrait(CatalogCoverQuery("Artist", false)) { true }?.getRGB(0, 0))
+        assertThrows(InterruptedException::class.java) { lookup.loadPortrait(CatalogCoverQuery("Artist", false)) { false } }
+    }
+
     private fun lookup(rows: List<MediaItem>) = CatalogCueCover(page = { _, _, _ -> rows })
 
     private fun item(audio: Path, id: String) =

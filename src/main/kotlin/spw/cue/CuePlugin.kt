@@ -4,7 +4,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.xuncorp.spw.workshop.api.ActionShortcut
-import com.xuncorp.spw.workshop.api.Channel
 import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint
 import com.xuncorp.spw.workshop.api.PluginContext
 import com.xuncorp.spw.workshop.api.PluginPermission
@@ -24,7 +23,10 @@ import java.awt.event.KeyEvent
 import java.util.function.Consumer
 import javax.swing.SwingUtilities
 
-private const val SUPPORTED_SPW_VERSION = "1.20.0"
+// Distribution and version labels do not establish which hooks exist.
+// Validate each native binding against the running host after permission checks.
+internal fun hasDesktopCueUi(os: String): Boolean =
+    os.startsWith("Windows", ignoreCase = true) || os.startsWith("Linux", ignoreCase = true)
 
 class CuePlugin(context: PluginContext) : SpwPlugin(context) {
     @OptIn(UnstableSpwWorkshopApi::class)
@@ -32,8 +34,12 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val albumRefresh = AlbumCueRefresh()
         val playbackLookup = PlaybackCueLookup()
+        val windowsCoverSync = WindowsCoverSync()
+        val lyrics = CurrentCueLyrics()
         val configChanges = CoroutineChannel<ConfigHelper>(CoroutineChannel.CONFLATED)
         @Volatile var preferCueLyrics = false
+        var uiStatus = "等待核验"
+        var uiFailure: String? = null
         var configReady = false
         var preparingNativeUi = false
     }
@@ -48,7 +54,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
     private var albumCoverHook: AutoCloseable? = null
     private var gridCoverHook: AutoCloseable? = null
     private var artistCoverHook: AutoCloseable? = null
-    private var playbackCover: PlaybackCoverFallback? = null
+    @Volatile private var playbackCover: PlaybackCoverFallback? = null
     private var songCoverHook: AutoCloseable? = null
     private var songPageHook: AutoCloseable? = null
     private var songPage: NativeSongCue? = null
@@ -74,21 +80,16 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
     @Synchronized
     override fun start() {
         if (activeSession != null) return
-        if (pluginContext.spwVersion != SUPPORTED_SPW_VERSION) {
-            WorkshopApi.ui.toast("此版本需要椒盐播放器 $SUPPORTED_SPW_VERSION", WorkshopApi.Ui.ToastType.Warning)
-            return
-        }
         CueSessionTrace.clear()
         val session = Session()
         activeSession = session
         PlaybackProbe.cueLyrics = { media, before ->
             if (activeSession !== session || before != session.preferCueLyrics) null
-            else CueLyrics.load(media).takeIf { activeSession === session }
+            else session.lyrics.load(media).takeIf { activeSession === session }
         }
-        val manager = WorkshopApi.manager
-        if (manager.isPermissionGranted(PluginPermission.KEY_BINDINGS)) {
+        if (hasPermission(PluginPermission.KEY_BINDINGS)) {
             try {
-                shortcut = manager.keyBindingManager.register(
+                shortcut = WorkshopApi.manager.keyBindingManager.register(
                     "open-cue-probe", "CUE for Salt Player：打开 CUE 分轨窗口",
                     ActionShortcut(KeyEvent.VK_U, ActionShortcut.CONTROL or ActionShortcut.ALT),
                     false
@@ -136,21 +137,29 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
         }
     }
 
-    private fun canReadLibrary(): Boolean =
-        WorkshopApi.manager.isPermissionGranted(PluginPermission.LIBRARY_READ)
+    // Missing or incompatible Workshop permission APIs cannot grant access.
+    private fun hasPermission(permission: PluginPermission): Boolean = try {
+        WorkshopApi.manager.isPermissionGranted(permission)
+    } catch (_: Exception) {
+        false
+    } catch (_: LinkageError) {
+        false
+    }
+
+    private fun canReadLibrary(): Boolean = hasPermission(PluginPermission.LIBRARY_READ)
 
     private fun nativeUnavailableReason(): String? = when {
         !canTryNativeUi() -> "当前宿主未启用原生接入"
         !canReadLibrary() -> "未授予曲库读取权限"
-        !WorkshopApi.manager.isPermissionGranted(PluginPermission.CLASS_TRANSFORM) ->
+        !hasPermission(PluginPermission.CLASS_TRANSFORM) ->
             "未授予方法与 UI Hook 权限"
-        else -> null
+        else -> activeSession?.uiFailure
     }
 
     private fun prepareNativeUi(session: Session) {
         nativeUnavailableReason()?.let { reason ->
             showNativeUnavailable(reason)
-            startPopupFallback(session)
+            if (session.uiFailure == null) startPopupFallback(session)
             return
         }
         if (!session.configReady || session.preparingNativeUi || nativeIndexReady) return
@@ -162,7 +171,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                "宿主索引准备失败：${error.javaClass.simpleName}"
+                "保留原生绘制 · ${error.message ?: error.javaClass.simpleName}"
             } catch (error: LinkageError) {
                 "宿主接口不兼容：${error.javaClass.simpleName}"
             }
@@ -182,9 +191,13 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
                         }
                     }
                 } else {
+                    if (failure != null) {
+                        session.uiFailure = failure
+                        session.uiStatus = failure
+                    }
                     showNativeUnavailable(reason)
                 }
-                startPopupFallback(session)
+                if (session.uiFailure == null) startPopupFallback(session)
             }
         }
     }
@@ -199,7 +212,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
 
     private fun registerMiniPlayer(session: Session) {
         miniPlayerStatus = try {
-            miniPlayerCue = NativeMiniPlayerCue(session.playbackLookup, { activeSession === session }, { songVisibility?.playbackExclusions().orEmpty() }) { status ->
+            miniPlayerCue = NativeMiniPlayerCue(session.playbackLookup, { activeSession === session }, session.lyrics, session.windowsCoverSync, { songVisibility?.playbackExclusions().orEmpty() }) { status ->
                 if (activeSession === session) miniPlayerStatus = status
             }
             miniPlayerStatus
@@ -236,15 +249,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
         }
     }
 
-    private fun canTryNativeUi(): Boolean {
-        val os = System.getProperty("os.name").orEmpty()
-        val windows = os.startsWith("Windows", ignoreCase = true)
-        val linux = os.startsWith("Linux", ignoreCase = true)
-        return when (pluginContext.spwChannel) {
-            Channel.MS -> windows
-            Channel.Steam -> windows || linux
-        }
-    }
+    private fun canTryNativeUi(): Boolean = hasDesktopCueUi(System.getProperty("os.name").orEmpty())
 
     @OptIn(UnstableSpwWorkshopApi::class)
     private fun observeConfig(session: Session) {
@@ -338,6 +343,13 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
             prepareNativeUi(session)
             return
         }
+        val verdict = HostUiCompatibility.verdict
+        session.uiStatus = verdict.report
+        if (verdict.binding == null) {
+            session.uiFailure = verdict.report
+            showNativeUnavailable(verdict.report)
+            return
+        }
         albumHookStatus = try {
             if (retry) {
                 closeAlbumCoverHook()
@@ -410,7 +422,7 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
                 try {
                     cover.installArtists({ activeSession === session }) { status ->
                         if (activeSession === session) artistCoverStatus = status
-                    }.also { artistCoverStatus = "已注册，等待艺术家头像绘制" }
+                    }.also { artistCoverStatus = cover.portraitMode }
                 } catch (error: Exception) {
                     artistCoverStatus = "注册失败：${error.message ?: error.javaClass.simpleName}"
                     null
@@ -457,12 +469,12 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
         playbackCoverStatus = when {
             !canTryNativeUi() ->
                 "当前宿主未启用原生接入"
-            !WorkshopApi.manager.isPermissionGranted(PluginPermission.CLASS_TRANSFORM) ->
+            !hasPermission(PluginPermission.CLASS_TRANSFORM) ->
                 "未授予方法与 UI Hook 权限"
             else -> {
                 playbackCoverStatus = "已订阅播放状态，等待当前音频"
                 try {
-                    playbackCover = PlaybackCoverFallback(session.playbackLookup, { activeSession === session }) { status ->
+                    playbackCover = PlaybackCoverFallback(session.playbackLookup, session.windowsCoverSync, { activeSession === session }) { status ->
                         if (activeSession === session) playbackCoverStatus = status
                     }
                     return
@@ -583,10 +595,10 @@ class CuePlugin(context: PluginContext) : SpwPlugin(context) {
             "${pluginContext.spwVersion} / ${pluginContext.spwChannel} / ${System.getProperty("os.name")}",
             albumStatus = {
                 val taskbar = taskbarStatus?.let { "\n任务栏  $it" }.orEmpty()
-                "注册  $albumHookStatus\n页面  $albumPageStatus\n专辑统计  $albumStatisticsStatus\n封面  $albumCoverStatus\n专辑卡片  $gridCoverStatus\n艺术家头像  $artistCoverStatus\n歌曲封面  $songCoverStatus\n播放封面  $playbackCoverStatus\n播控条  $miniPlayerStatus$taskbar"
+                "注册  $albumHookStatus\n兼容检测  ${session.uiStatus}\n页面  $albumPageStatus\n专辑统计  $albumStatisticsStatus\n封面  $albumCoverStatus\n专辑卡片  $gridCoverStatus\n艺术家头像  $artistCoverStatus\n歌曲封面  $songCoverStatus\n播放封面  $playbackCoverStatus\n封面现场  ${playbackCover?.diagnostics() ?: "未启用"}\n分轨歌词  ${session.lyrics.diagnostics()}\n播控条  $miniPlayerStatus$taskbar"
             },
             retryAlbumHook = { registerAlbumHook(session, retry = true) },
-            songReport = { songDiagnostics.report() },
+            songReport = { songDiagnostics.report() + songVisibility?.storageWarning().orEmpty() },
             diagnoseSongs = { onUpdated -> diagnoseSongs(session, onUpdated) },
             mountSongs = { mountSongs(session) },
             visibility = { songVisibility?.recovery },

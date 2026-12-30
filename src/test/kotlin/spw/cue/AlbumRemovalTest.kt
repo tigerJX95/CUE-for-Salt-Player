@@ -45,6 +45,21 @@ class AlbumRemovalTest {
         assertEquals(keys.toSet(), reopened.recovery.value.hiddenInSongs)
     }
 
+    @Test fun recoveryActionsSurviveRemovalAndFollowRestoration() {
+        val store = bind()
+        val page = AlbumPageCues(listOf(AlbumCueSource("disc", cue.tracks.first().audio, cue)), false)
+        assertTrue(page.showActions)
+        assertFalse(page.recoverable)
+        store.remove(keys.toSet())
+        flush()
+        assertTrue(CueRemoval.visibleAlbum(cue).tracks.isEmpty())
+        assertTrue(page.showActions && page.recoverable)
+        assertFalse(AlbumPageCues(emptyList(), false).showActions)
+        store.restoreRemoved(keys.toSet())
+        flush()
+        assertTrue(page.showActions && !page.recoverable)
+    }
+
     @Test fun mixedAlbumQueueDropsOnlyTheExhaustedPhysicalFile() {
         val store = bind()
         val other = cue.copy(tracks = cue.tracks.map { it.copy(audio = Path.of("other.wav")) })

@@ -87,9 +87,9 @@ internal class NativeAlbumCue(
     private class DiscRequest(val ids: List<String>, val revision: Long)
     private var discRequest: DiscRequest? = null
     private var discLookup: Job? = null
-    private var discMatches by mutableStateOf<Pair<DiscRequest, Map<String, AlbumCue>>?>(null)
+    private var discMatches by mutableStateOf<Pair<DiscRequest, AlbumPageCues>?>(null)
     private val multiDiscSeeking = mutableStateOf(false)
-    private var matchedAlbum by mutableStateOf<Pair<MatchedAlbum, AlbumCue>?>(null)
+    private var matchedAlbum by mutableStateOf<Pair<MatchedAlbum, AlbumPageCues>?>(null)
     data class Artwork(val trackId: String, val revision: Long, val image: ImageBitmap)
     var artwork by mutableStateOf<Artwork?>(null)
         private set
@@ -100,7 +100,7 @@ internal class NativeAlbumCue(
             val args = call.args
             val tracks = target.albumTracks(args)
             if (tracks.isEmpty()) return
-            val page = args.getOrNull(5) ?: return
+            val page = target.page(args) ?: return
             val scope = args.lastOrNull() ?: return
             report("已收到专辑页回调，等待插入分轨区")
             val (proxy, list) = target.recordList(scope)
@@ -114,35 +114,37 @@ internal class NativeAlbumCue(
             if (!list.hasFooter || !active()) return
             call.setResult(result)
             val ids = tracks.map { it.id }
-            list.placeAlbumActions(target::isVisibleDiscHeading, { heading ->
-                if (active()) AlbumCueActions({ refreshAlbum(ids) }, { openAlbum(ids) }, hasRemovedDisc(ids), heading)
-                else heading()
-            }, { appendAlbumActions(scope, ids) })
             val revision = refresh.revision(ids)
             val track = tracks.singleOrNull()
+            val match = track?.let { MatchedAlbum(page, it.id, revision) }
+            val resultForPage = pageCues(ids, revision, match)
+            if (resultForPage?.showActions == true) {
+                list.placeAlbumActions(target::isVisibleDiscHeading, { heading ->
+                    if (active()) AlbumCueActions({ refreshAlbum(ids) }, { openAlbum(ids) }, resultForPage.recoverable, heading)
+                    else heading()
+                }, { appendAlbumActions(scope, ids, resultForPage) })
+            }
             if (track == null) {
                 val byId = tracks.associateBy { it.id }
-                val request = loadDiscMatches(ids, revision)
-                val matches = discMatches?.takeIf { it.first === request }?.second.orEmpty()
+                val matches = resultForPage?.matches.orEmpty()
                 val hideWhole = hideWholeTrack()
                 val hiddenIds = matches.filterValues { hideAlbumSource(it, hideWhole) }.keys
                 val context = albumPlaybackSources(tracks, matches)
                 val knownSequence = albumSequence(context, matches)
                 list.applyByTrack(ids, hiddenIds, append = { id, hidden ->
-                    appendDisc(scope, byId.getValue(id), hidden, matches[id], revision, knownSequence, context)
+                    // Reuse the album scan. Never add empty per-song CUE rows to a normal album.
+                    matches[id]?.let { appendDisc(scope, byId.getValue(id), hidden, it, revision, knownSequence, context) }
                 }, appendFallback = {
-                    appendMultiDisc(scope, tracks, revision)
+                    resultForPage?.let { appendMultiDisc(scope, tracks, revision, it) }
                 }, cues = matches)
                 return
             }
 
-            cancelDiscLookup()
-            val match = MatchedAlbum(page, track.id, revision)
-            val album = matchedAlbum?.takeIf { it.first == match }?.second
+            val album = resultForPage?.matches?.get(track.id)
             val hide = hideAlbumSource(album, hideWholeTrack())
             val cues = if (album == null) emptyMap() else mapOf(track.id to album)
             list.apply(hide, cues) { hidden ->
-                append(scope, match, track, hidden, compact = true) || CueRemoval.fullyRemoved(album)
+                append(scope, checkNotNull(match), track, hidden, compact = true) || CueRemoval.fullyRemoved(album)
             }
         } catch (error: Exception) {
             report("构建专辑分轨区失败：${error.javaClass.simpleName}")
@@ -154,17 +156,19 @@ internal class NativeAlbumCue(
         try {
             val tracks = target.albumTracks(call.args)
             if (tracks.isEmpty()) return
-            val page = call.args.getOrNull(5) ?: return
+            val page = target.page(call.args) ?: return
             val scope = call.args.lastOrNull() ?: return
             val ids = tracks.map { it.id }
             val revision = refresh.revision(ids)
             val track = tracks.singleOrNull()
+            val match = track?.let { MatchedAlbum(page, it.id, revision) }
+            val resultForPage = pageCues(ids, revision, match)
             if (track == null) {
-                appendMultiDisc(scope, tracks, revision)
+                resultForPage?.let { appendMultiDisc(scope, tracks, revision, it) }
             } else {
-                append(scope, MatchedAlbum(page, track.id, revision), track, hidden = false, compact = false)
+                append(scope, checkNotNull(match), track, hidden = false, compact = false)
             }
-            appendAlbumActions(scope, ids)
+            if (resultForPage?.showActions == true) appendAlbumActions(scope, ids, resultForPage)
         } catch (error: Exception) {
             report("读取专辑页失败：${error.javaClass.simpleName}")
         }
@@ -179,12 +183,16 @@ internal class NativeAlbumCue(
             try {
                 val context = currentCoroutineContext()
                 val albums = runInterruptible(Dispatchers.IO) {
-                    LibraryProbe.findAlbumCueSources(request.ids) { active() && context.isActive }
-                        .associate { it.trackId to it.cue }
+                    LibraryProbe.findAlbumPage(request.ids) { active() && context.isActive }
                 }
                 EventQueue.invokeLater {
                     // A toggle or album change may have superseded this request while the lookup ran.
-                    if (active() && discRequest === request) discMatches = request to albums
+                    if (active() && discRequest === request) {
+                        discMatches = request to albums
+                        if (albums.sources.isEmpty()) {
+                            report(if (albums.needsDiagnosis) "CUE 识别异常，可在管理分轨中查看诊断" else "普通专辑，沿用原生列表")
+                        }
+                    }
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -201,15 +209,21 @@ internal class NativeAlbumCue(
         discLookup = null
     }
 
-    private fun hasRemovedDisc(ids: List<String>): Boolean {
-        if (ids.size == 1) return CueRemoval.fullyRemoved(matchedAlbum?.takeIf { it.first.trackId == ids.first() }?.second)
-        return discMatches?.takeIf { it.first.ids == ids }?.second?.values?.any { CueRemoval.fullyRemoved(it) } == true
+    // Read observable results before changing the host list. Pending or stale
+    // results must leave the original heading and unnumbered layout untouched.
+    private fun pageCues(ids: List<String>, revision: Long, single: MatchedAlbum?): AlbumPageCues? {
+        if (single != null) {
+            cancelDiscLookup()
+            return matchedAlbum?.takeIf { it.first == single }?.second
+        }
+        val request = loadDiscMatches(ids, revision)
+        return discMatches?.takeIf { it.first === request }?.second
     }
 
-    private fun appendAlbumActions(scope: Any, ids: List<String>) {
+    private fun appendAlbumActions(scope: Any, ids: List<String>, result: AlbumPageCues) {
         try {
             target.appendCue(scope, "album-actions:${ids.first()}") {
-                if (active()) AlbumCueActions({ refreshAlbum(ids) }, { openAlbum(ids) }, hasRemovedDisc(ids))
+                if (active()) AlbumCueActions({ refreshAlbum(ids) }, { openAlbum(ids) }, result.recoverable)
             }
         } catch (error: Exception) {
             report("追加 CUE 管理操作失败：${error.javaClass.simpleName}")
@@ -217,7 +231,7 @@ internal class NativeAlbumCue(
     }
 
     private fun appendDisc(
-        scope: Any, track: AlbumHookTarget.Track, hidden: Boolean, resolvedCue: AlbumCue?,
+        scope: Any, track: AlbumHookTarget.Track, hidden: Boolean, resolvedCue: AlbumCue,
         revision: Long, sequence: CueAlbumSequence?, context: List<AlbumHookTarget.Track>
     ) {
         try {
@@ -235,19 +249,20 @@ internal class NativeAlbumCue(
         }
     }
 
-    private fun appendMultiDisc(scope: Any, tracks: List<AlbumHookTarget.Track>, revision: Long): Boolean {
-        if (!active()) return false
+    private fun appendMultiDisc(
+        scope: Any, tracks: List<AlbumHookTarget.Track>, revision: Long, page: AlbumPageCues
+    ) {
+        if (!active() || page.sources.isEmpty()) return
         val ids = tracks.map { it.id }
         val byId = tracks.associateBy { it.id }
         target.appendCue(scope, ids.joinToString(prefix = "multi-disc:", separator = ",") { "${it.length}:$it" }) {
             if (active()) {
-                MultiDiscCueRows(ids, revision, active, report, currentTrack) { id, matches ->
+                MultiDiscCueRows(ids, revision, page, active, report, currentTrack) { id, matches ->
                     val context = albumPlaybackSources(tracks, matches)
                     byId[id]?.let { playbackFor(it, albumSequence(context, matches), context) }
                 }
             }
         }
-        return true
     }
 
     private fun albumSequence(tracks: List<AlbumHookTarget.Track>, matches: Map<String, AlbumCue>): CueAlbumSequence? {
@@ -288,10 +303,10 @@ internal class NativeAlbumCue(
                 if (active()) {
                     AlbumCueRows(match.trackId, hidden, active, report, currentTrack, match.revision,
                         playForAlbum = { cue -> playbackFor(track, albumSequence(listOf(track), mapOf(track.id to cue))) }
-                    ) { album, cover ->
+                    ) { result, cover ->
                         if (refresh.revision(listOf(match.trackId)) != match.revision) return@AlbumCueRows
-                        if (album != null && album.tracks.isNotEmpty()) {
-                            matchedAlbum = match to album
+                        if (result?.showActions == true) {
+                            matchedAlbum = match to result
                             artwork = cover?.let { Artwork(match.trackId, match.revision, it) }
                         } else if (matchedAlbum?.first == match) {
                             matchedAlbum = null
@@ -364,24 +379,30 @@ private fun AlbumCueRows(
     trackId: String, wholeTrackHidden: Boolean, active: () -> Boolean,
     report: (String) -> Unit, currentTrack: @Composable () -> CueTrack?, revision: Long, sharedSeeking: MutableState<Boolean>? = null,
     resolvedCue: AlbumCue? = null, playForAlbum: (AlbumCue) -> ((Long, Boolean) -> Unit)?,
-    onMatch: ((AlbumCue?, ImageBitmap?) -> Unit)? = null
+    onMatch: ((AlbumPageCues?, ImageBitmap?) -> Unit)? = null
 ) {
     var cue by remember(trackId, revision, resolvedCue) { mutableStateOf(resolvedCue) }
     LaunchedEffect(trackId, revision, resolvedCue) {
         if (resolvedCue != null) return@LaunchedEffect
         report("正在通过公开曲库查找整轨及对应的 CUE")
         try {
-            val (loaded, image) = withContext(Dispatchers.IO) {
-                val album = LibraryProbe.findAlbumCue(trackId)
-                val image = album.tracks.firstOrNull()?.audio?.takeIf { onMatch != null }?.let { audio ->
+            val (result, image) = runInterruptible(Dispatchers.IO) {
+                val page = LibraryProbe.findAlbumPage(listOf(trackId), active)
+                val image = page.sources.firstOrNull()?.audio?.takeIf { onMatch != null }?.let { audio ->
                     runCatching { FolderCover.loadAlbum(listOf(audio))?.toComposeImageBitmap() }.getOrNull()
                 }
-                album to image
+                page to image
             }
+            if (!active()) return@LaunchedEffect
+            val loaded = result.matches[trackId]
             cue = loaded
-            val tracks = loaded.tracks
-            onMatch?.invoke(loaded, image)
-            report(if (tracks.isEmpty()) "已读取专辑整轨，未找到匹配 CUE" else "已识别 ${tracks.size} 轨，等待界面应用")
+            val tracks = loaded?.tracks.orEmpty()
+            onMatch?.invoke(result, image)
+            report(when {
+                result.needsDiagnosis -> "CUE 识别异常，可在管理分轨中查看诊断"
+                tracks.isEmpty() -> "普通专辑，沿用原生列表"
+                else -> "已识别 ${tracks.size} 轨，等待界面应用"
+            })
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -399,28 +420,13 @@ private fun AlbumCueRows(
 
 @Composable
 private fun MultiDiscCueRows(
-    ids: List<String>, revision: Long, active: () -> Boolean, report: (String) -> Unit,
+    ids: List<String>, revision: Long, page: AlbumPageCues, active: () -> Boolean, report: (String) -> Unit,
     currentTrack: @Composable () -> CueTrack?,
     playAt: (String, Map<String, AlbumCue>) -> ((Long, Boolean) -> Unit)?
 ) {
-    var sources by remember(ids, revision) { mutableStateOf<List<AlbumCueSource>>(emptyList()) }
     val seeking = remember(ids, revision) { mutableStateOf(false) }
-    LaunchedEffect(ids, revision) {
-        report("正在查找专辑各碟的 CUE")
-        try {
-            val loaded = withContext(Dispatchers.IO) {
-                val context = currentCoroutineContext()
-                LibraryProbe.findAlbumCueSources(ids) { active() && context.isActive }
-            }
-            sources = loaded
-            if (loaded.isEmpty()) report("未找到匹配的多碟 CUE")
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            if (active()) report("查找多碟 CUE 失败：${error.javaClass.simpleName}")
-        }
-    }
-    val matches = remember(sources) { sources.associate { it.trackId to it.cue } }
+    val sources = page.sources
+    val matches = page.matches
     val visible = sources.map { it to CueRemoval.visibleAlbum(it.cue) }.filter { it.second.tracks.isNotEmpty() }
     if (visible.isEmpty()) return
     SideEffect { report("已提交至原生布局 · ${visible.size} 碟 · ${visible.sumOf { it.second.tracks.size }} 轨") }

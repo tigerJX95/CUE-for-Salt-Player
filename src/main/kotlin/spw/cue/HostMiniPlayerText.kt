@@ -26,7 +26,13 @@ internal class HostMiniPlayerText {
     private val stack = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
     private val sources = mapOf("getUiTitle" to Role.TITLE, "getUiArtist" to Role.ARTIST)
     private val labelCalls = mini.declaredMethods
-        .filter { Modifier.isStatic(it.modifiers) && it.parameterTypes.firstOrNull() == HostCatalog.media }
+        .filter { Modifier.isStatic(it.modifiers) && it.parameterTypes.let { parameters ->
+            // The Steam 1.21 artist label lives in an animated lambda with a leading Boolean.
+            parameters.firstOrNull() == HostCatalog.media ||
+                (parameters.firstOrNull() == Boolean::class.javaPrimitiveType &&
+                    parameters.getOrNull(1) == HostCatalog.media &&
+                    parameters.getOrNull(2)?.name == "androidx.compose.animation.AnimatedContentScope")
+        } }
         .flatMap { method ->
             var role: Role? = null
             HostCatalog.callOffsets(method).mapNotNull { (offset, call) ->
@@ -55,14 +61,20 @@ internal class HostMiniPlayerText {
     }
     private val artistGroups by lazy {
         labelCalls.filter { it.second == Role.ARTIST }.mapNotNull { (site) ->
-            val instructions = HostCatalog.code(site.resolveMethod()).filterIsInstance<Instruction>()
+            val method = site.resolveMethod()
+            val instructions = HostCatalog.code(method).filterIsInstance<Instruction>()
             val artistRead = instructions.indexOfFirst {
                 it is InvokeInstruction && it.owner().asInternalName() == "com/xuncorp/voxzen/util/PiscesUtilKt" &&
                     it.name().stringValue() == "getUiArtist"
             }
             if (artistRead < 0) return@mapNotNull null
             val start = instructions.take(artistRead).indexOfLast { it.isComposerGroup("startReplaceGroup") }
-            groupKey(instructions, start)
+            // The newer Alpha extracts MiniPlayerArtist into its own restartable
+            // composable. Only accept the verified artist call with that signature.
+            if (start >= 0) groupKey(instructions, start)
+            else if (method.parameterTypes.contentEquals(arrayOf(HostCatalog.media, Composer::class.java, Integer.TYPE)) &&
+                method.returnType == Void.TYPE && labelCalls.count { it.first.resolveMethod() == method } == 1
+            ) restartGroupKey(method) else null
         }.toSet()
     }
 

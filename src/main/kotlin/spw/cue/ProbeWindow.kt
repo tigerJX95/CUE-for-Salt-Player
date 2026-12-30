@@ -23,6 +23,15 @@ import javax.swing.Timer
 import javax.swing.WindowConstants
 import javax.swing.filechooser.FileNameExtensionFilter
 
+internal fun diagnosticFileName(path: String?): String {
+    if (path.isNullOrBlank()) return "无"
+    if ("://" in path && !path.startsWith("file://", ignoreCase = true)) return "非本地媒体"
+    val local = if (path.startsWith("file:", ignoreCase = true)) path.substringBefore('?').substringBefore('#') else path
+    return local.substringAfterLast('/').substringAfterLast('\\')
+        .filterNot { it.isISOControl() || it.category == CharCategory.FORMAT }
+        .take(255).ifBlank { "本地媒体" }
+}
+
 internal class ProbeWindow(
     version: String, private val host: String,
     private val albumStatus: () -> String,
@@ -226,7 +235,7 @@ internal class ProbeWindow(
             when {
                 audio == null -> status = "请先在椒盐播放本地整轨，或手动打开 CUE。"
                 cue == null -> {
-                    report = "当前播放  $audio"
+                    report = "当前播放  ${diagnosticFileName(audio.toString())}"
                     status = "未找到匹配的外置或内嵌 CUE，可手动打开外置 CUE 排查。"
                 }
                 else -> showResult(cue.file, cue.result, "已找到")
@@ -307,7 +316,7 @@ internal class ProbeWindow(
         result = data
         report = buildString {
             appendLine("CUE  ${file?.fileName ?: "当前专辑"}  ·  ${data.sheet.encoding}  ·  ${data.sheet.title.orEmpty()}")
-            appendLine("当前播放  ${data.current?.path ?: "无"}")
+            appendLine("当前播放  ${diagnosticFileName(data.current?.path)}")
             if (canReadLibrary()) {
                 appendLine("曲库匹配  ${data.matches.size} / ${data.sheet.tracks.map { it.audio }.distinct().size} 个音频文件")
             } else {

@@ -5,6 +5,7 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
 internal data class CueSheet(
     val encoding: String,
@@ -45,14 +46,22 @@ internal fun String?.artistName(): String? {
 
 internal object CueParser {
     private const val MAX_BYTES = 1024 * 1024
-    private val filePattern = Regex("""(?:"([^"]+)"|(.+?))\s+[A-Z0-9_]+""", RegexOption.IGNORE_CASE)
+    private val fileType = Regex("[a-zA-Z0-9_]+")
+    private fun fileName(value: String): String {
+        val split = value.indexOfLast(Char::isWhitespace)
+        require(split > 0 && fileType.matches(value.substring(split + 1))) { "FILE 格式错误" }
+        val path = value.substring(0, split).trimEnd().removeSurrounding("\"")
+        require(path.isNotBlank() && '"' !in path) { "FILE 文件名无效" }
+        return path
+    }
+
     private val trackPattern = Regex("""([0-9]{2})\s+([A-Z0-9_/]+)""", RegexOption.IGNORE_CASE)
     private val indexPattern = Regex("""([0-9]{2})\s+(.+)""")
     private val timestamp = Regex("""([0-9]{2,6}):([0-9]{2}):([0-9]{2})""")
 
     fun read(cue: Path): CueSheet {
-        require(Files.isRegularFile(cue)) { "请选择普通 CUE 文件" }
-        val bytes = Files.newInputStream(cue).use { it.readNBytes(MAX_BYTES + 1) }
+        require(Files.isRegularFile(cue, NOFOLLOW_LINKS)) { "请选择普通 CUE 文件" }
+        val bytes = Files.newInputStream(cue, NOFOLLOW_LINKS).use { it.readNBytes(MAX_BYTES + 1) }
         require(bytes.size <= MAX_BYTES) { "CUE 文件超过 1 MiB" }
         val (encoding, source) = requireNotNull(decodeLocalText(bytes)) {
             "无法解码 CUE。请使用 UTF-8、GBK 或带 BOM 的 UTF-16"
@@ -99,15 +108,18 @@ internal object CueParser {
         var current: Draft? = null
         val drafts = mutableListOf<Draft>()
         source.lineSequence().forEachIndexed { lineNumber, raw ->
+            if (lineNumber % 128 == 0 && Thread.currentThread().isInterrupted) throw InterruptedException()
             val line = raw.trim()
             val split = line.indexOfFirst(Char::isWhitespace).let { if (it < 0) line.length else it }
+            if (split > 9) return@forEachIndexed // Unknown directive, no need to copy a long token.
             val command = line.substring(0, split).uppercase()
+            if (command == "REM") return@forEachIndexed
             val value = line.substring(split).trim()
             try {
                 when (command) {
                     "FILE" -> {
-                        val match = requireNotNull(filePattern.matchEntire(value)) { "FILE 格式错误" }
-                        val path = match.groupValues[1].ifEmpty { match.groupValues[2] }
+                        require(value.length <= 8192) { "FILE 过长" }
+                        val path = fileName(value)
                         if (embeddedAudio == null) {
                             audio = resolveAudio(folder, path)
                         } else {
@@ -127,6 +139,7 @@ internal object CueParser {
                     }
                     "TITLE", "PERFORMER" -> {
                         val text = value.removeSurrounding("\"")
+                        require(text.length <= 4096) { "标题或艺术家名称过长" }
                         val track = current
                         if (track != null) {
                             if (command == "TITLE") track.title = text else track.performer = text

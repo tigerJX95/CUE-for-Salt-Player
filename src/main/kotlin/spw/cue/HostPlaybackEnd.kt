@@ -20,16 +20,37 @@ internal object HostPlaybackEnd {
     fun resolve(): Binding {
         val player = HostCatalog.type("com.xuncorp.pisces.PiscesPlayer")
         val callback = HostCatalog.owner("mixStreamCallback.onEnded")
-        val finish = callback.declaredMethods.single { method ->
-            method.parameterCount == 0 && method.returnType == Void.TYPE &&
-                HostCatalog.calls(method).any { it.name().stringValue().startsWith("runBlocking") }
-        }
         val engine = callback.declaredFields.single { !Modifier.isStatic(it.modifiers) && player.isAssignableFrom(it.type) }
             .apply { check(trySetAccessible()) }
-        val switching = HostCatalog.calls(finish).filter {
+        // Identify the engine read and manual-switch guard shared by both callbacks.
+        val entry = callback.declaredMethods.single { method ->
+            Modifier.isPublic(method.modifiers) && !Modifier.isStatic(method.modifiers) &&
+                method.parameterCount == 0 && method.returnType == Void.TYPE &&
+                HostCatalog.code(method).filterIsInstance<FieldInstruction>().any {
+                    it.opcode() == Opcode.GETFIELD && it.owner().asInternalName() == callback.name.replace('.', '/') &&
+                        it.name().stringValue() == engine.name
+                }
+        }
+        val calls = HostCatalog.calls(entry)
+        val switching = calls.filter {
             it.opcode() == Opcode.INVOKESTATIC && it.owner().asInternalName() == engine.type.name.replace('.', '/') &&
                 it.type().stringValue() == "(${engine.type.descriptorString()})Ljava/lang/Object;"
         }.map(HostCatalog::resolve).single().apply { check(trySetAccessible()) }
+
+        // The second 1.21 Alpha moved the next-item lookup into an engine
+        // helper. Hook that step AFTER the host rejects stale or cancelled streams.
+        fun looksUpNext(method: Method) = HostCatalog.calls(method).any {
+            it.owner().asInternalName().startsWith("kotlinx/coroutines/") &&
+                it.name().stringValue().startsWith("runBlocking")
+        }
+        val finish = if (looksUpNext(entry)) entry else {
+            val stream = callback.declaredFields.single { !Modifier.isStatic(it.modifiers) && it != engine }
+            val descriptor = "(${engine.type.descriptorString()}${stream.type.descriptorString()})V"
+            calls.filter {
+                it.opcode() == Opcode.INVOKESTATIC && it.owner().asInternalName() == engine.type.name.replace('.', '/') &&
+                    it.type().stringValue() == descriptor
+            }.map(HostCatalog::resolve).distinct().single(::looksUpNext)
+        }
 
         val peekContract = player.declaredMethods.map { it.returnType }.distinct().single { type ->
             type.isInterface && type.declaredMethods.any {
@@ -71,8 +92,10 @@ internal object HostPlaybackEnd {
         // The player's synchronous end callback runs before its coroutine looks up the next item.
         // Respect the host's guard for end notifications caused by a manual source switch.
         val finish = register(binding.finish) { call, mode ->
-            val receiver = call.thisObject ?: return@register
-            if (binding.switching.invoke(null, binding.engine.get(receiver)) == null) {
+            val engine = if (Modifier.isStatic(binding.finish.modifiers)) {
+                call.args.firstOrNull()?.takeIf(binding.engine.type::isInstance) ?: return@register
+            } else binding.engine.get(call.thisObject ?: return@register)
+            if (binding.switching.invoke(null, engine) == null) {
                 interceptNaturalEnd(call) { advance(mode) }
             }
         }

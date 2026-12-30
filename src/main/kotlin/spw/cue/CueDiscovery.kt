@@ -14,6 +14,7 @@ internal enum class CueDiscoveryIssue(val label: String) {
     NoCue("没有找到外置或可用的内嵌 CUE"),
     UnreadableCue("候选 CUE 无法读取或解析"),
     NoMatchingTracks("候选 CUE 没有引用此音频的有效分轨，请检查 FILE 行"),
+    UnreadableEmbeddedCue("FLAC 内嵌 CUE 无法解析"),
     UnavailableDirectory("无法扫描音频目录或专辑父目录，可能超出扫描上限"),
     AmbiguousCue("有多份 CUE 同时指向此音频，请手动打开要查看的 CUE")
 }
@@ -126,7 +127,8 @@ internal object CueDiscovery {
 
     fun findAll(
         audioFiles: Collection<Path>, cache: ParsedCueCache? = null,
-        issues: MutableMap<Path, CueDiscoveryIssue>? = null, active: () -> Boolean
+        issues: MutableMap<Path, CueDiscoveryIssue>? = null,
+        onCueProblem: (() -> Unit)? = null, active: () -> Boolean
     ): Map<Path, LocatedCue> = buildMap {
         val scanned = cache?.let { mutableSetOf<Path>() }
         val remaining = mutableListOf<Path>()
@@ -143,6 +145,7 @@ internal object CueDiscovery {
                 scanned?.add(path)
                 if (cache == null) read(path) else cache.load(path)
             }
+            if (sheets.size < paths.size) onCueProblem?.invoke()
             val issue = when {
                 sheets.isNotEmpty() -> CueDiscoveryIssue.NoMatchingTracks
                 paths.isNotEmpty() -> CueDiscoveryIssue.UnreadableCue
@@ -166,10 +169,19 @@ internal object CueDiscovery {
             for ((audio, matches) in byAudio) {
                 val preferred = matches.filter { stem(it.path) == stem(audio) }.ifEmpty { matches }
                 val cue = preferred.singleOrNull()
-                if (cue == null) record(audio, CueDiscoveryIssue.AmbiguousCue) else put(audio, cue)
+                if (cue == null) {
+                    onCueProblem?.invoke()
+                    record(audio, CueDiscoveryIssue.AmbiguousCue)
+                } else put(audio, cue)
             }
             // A conflict at this level needs manual selection rather than a different source.
             val unmatched = available - byAudio.keys
+            // A same-name sidecar with a broken FILE line is repairable. A
+            // different, valid album sharing this directory does not qualify.
+            if (onCueProblem != null && unmatched.isNotEmpty() && scan.sheets.isNotEmpty()) {
+                val names = scan.sheets.mapTo(hashSetOf()) { stem(it.path) }
+                if (unmatched.any { stem(it) in names }) onCueProblem()
+            }
             remaining.addAll(unmatched)
             if (issues != null) unmatched.forEach { record(it, scan.unmatchedIssue) }
         }
@@ -203,7 +215,12 @@ internal object CueDiscovery {
             if (folder == null) remaining.addAll(files)
             else resolve(rootScans[folder] ?: scan(folder), files.toHashSet())
         }
-        val flac = EmbeddedFlacCue.Scanner()
+        // Only a real CUESHEET tag/block is evidence of an embedded CUE. The
+        // successful matches below remove this provisional issue, including fallbacks.
+        val flac = if (issues == null && onCueProblem == null) EmbeddedFlacCue.Scanner() else EmbeddedFlacCue.Scanner { audio ->
+            record(audio, CueDiscoveryIssue.UnreadableEmbeddedCue)
+            onCueProblem?.invoke()
+        }
         for (audio in remaining) {
             checkActive(active)
             if (!EmbeddedFlacCue.supports(audio)) continue

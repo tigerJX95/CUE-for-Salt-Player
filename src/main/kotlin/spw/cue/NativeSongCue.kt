@@ -677,9 +677,10 @@ internal class NativeSongCue(
             diagnostics.failed("接入曲库重新导入", error)
             null
         }
+        var creditHook: AutoCloseable? = null
         val artist = try {
             val binding = ArtistSongTarget.resolve(target.nativeList)
-            NativeArtistSongs(
+            val artistSongs = NativeArtistSongs(
                 binding, active,
                 automaticEnabled.map { it.enabled }, hideWholeTrack,
                 visibility?.hidden ?: flowOf(emptySet()), refreshRevision,
@@ -688,7 +689,26 @@ internal class NativeSongCue(
                     else projectArtistGroups(groups, hide, excluded)
                 },
                 { diagnostics.artistPage = it }
-            ).install().also { diagnostics.artistPage = "已注册，等待艺术家歌曲列表" }
+            )
+            artistSongs.install().also {
+                diagnostics.artistPage = "已注册，等待艺术家歌曲列表"
+                if (binding.search?.byResult == true) {
+                    creditHook = try {
+                        val credits = ArtistCreditBinding.resolve(binding.stateGetter.declaringClass)
+                        NativeArtistCredits(credits, target, previewScope, automaticEnabled.map { it.enabled },
+                            visibility?.hidden ?: flowOf(emptySet()), refreshRevision, active,
+                            { diagnostics.artistCredits = it }).let { panel ->
+                            panel.install().also { artistSongs.credits = panel }
+                        }
+                    } catch (e: Exception) {
+                        diagnostics.artistCredits = "注册失败 · ${e.javaClass.simpleName}"
+                        null
+                    } catch (e: LinkageError) {
+                        diagnostics.artistCredits = "宿主接口不兼容 · ${e.javaClass.simpleName}"
+                        null
+                    }
+                }
+            }
         } catch (error: Exception) {
             diagnostics.artistPage = "注册失败：${error.message ?: error.javaClass.simpleName}"
             null
@@ -701,6 +721,7 @@ internal class NativeSongCue(
         previewScope.launch { watchAutomatic() }
         previewScope.launch { watchExistingSongState() }
         return AutoCloseable {
+            runCatching { creditHook?.close() }
             runCatching { artist?.close() }
             importReady = false
             runCatching { importHook?.close() }
@@ -825,7 +846,10 @@ internal class NativeSongCue(
     private fun beforeOrderedStart(call: MethodHookParam) {
         if (!active() || call.isOriginalSkipped) return
         try {
-            val selection = call.args[1]
+            // The newer Alpha captures the add-to-play flag before the clicked track.
+            // Two-argument toolbar calls still carry the playback mode at index 1.
+            val flagFirst = call.args.size == 3 && call.args[1] is Boolean
+            val selection = call.args[if (flagFirst) 2 else 1]
             val mode = selection as? Enum<*>
             val displayed = playbackGroups(call.args.firstOrNull())
             val excluded = visibility?.playbackExclusions().orEmpty()
@@ -846,7 +870,7 @@ internal class NativeSongCue(
                 CueAlbumSequence.clear()
                 null
             }
-            if (call.args.getOrNull(2) == true) return
+            if (call.args.getOrNull(if (flagFirst) 1 else 2) == true) return
             val random = mode?.name == "Random"
             val ordered = CueSongOrder.isOrdered(mode?.name)
             if ((random || ordered) && displayed == null && excluded.isNotEmpty() && mount.value.enabled) {

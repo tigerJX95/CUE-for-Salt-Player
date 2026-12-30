@@ -10,15 +10,24 @@ internal data class ArtistSongSearch(val tracks: List<*>, val query: String)
 /** Read the debounced query and complete list captured by the artist's state producer. */
 internal class ArtistSongSearchBinding private constructor(
     val producer: Method,
-    private val viewModel: Field,
+    private val viewModel: Field?,
+    private val artistWithTracks: Method?,
     private val tracks: Field,
     private val query: Field,
     private val groupTracks: Method,
     private val groupMode: Field
 ) {
+    private val readTracks = artistWithTracks?.returnType?.getMethod("getTracks")
+    val byResult get() = artistWithTracks != null
+
     fun read(producer: Any, expectedOwner: Any): ArtistSongSearch? {
-        if (viewModel.get(producer) !== expectedOwner) return null
-        return ArtistSongSearch(tracks.get(producer) as List<*>, query.get(producer).toString())
+        if (viewModel != null && viewModel.get(producer) !== expectedOwner) return null
+        val all = if (artistWithTracks == null) tracks.get(producer) else {
+            val data = (tracks.get(producer) as? Pair<*, *>)?.first ?: return null
+            readTracks!!.invoke(artistWithTracks.invoke(data))
+        }
+        val text = query.get(producer) as? CharSequence ?: return null
+        return ArtistSongSearch(all as? List<*> ?: return null, text.toString())
     }
 
     fun group(tracks: List<Any>): Map<*, *> = groupTracks.invoke(null, tracks, groupMode.get(null)) as Map<*, *>
@@ -30,7 +39,8 @@ internal class ArtistSongSearchBinding private constructor(
             val producer = HostCatalog.candidates("ArtistWithTracks").filter { it.startsWith(prefix) }
                 .map(HostCatalog::type).filter { candidate ->
                     val captures = candidate.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }.map(Field::getType)
-                    captures.containsAll(listOf(owner, List::class.java, CharSequence::class.java))
+                    captures.containsAll(listOf(owner, List::class.java, CharSequence::class.java)) ||
+                        (Pair::class.java in captures && Any::class.java in captures)
                 }.flatMap { it.declaredMethods.asList() }.single { method ->
                     method.name == "invokeSuspend" && method.returnType == Any::class.java &&
                         method.parameterTypes.contentEquals(arrayOf(Any::class.java)) &&
@@ -53,8 +63,16 @@ internal class ArtistSongSearchBinding private constructor(
                 it.owner().asInternalName() == mode.name.replace('.', '/') &&
                     it.type().stringValue() == mode.descriptorString()
             }
+            val paired = producer.declaringClass.declaredFields.any {
+                it.type == Pair::class.java && !Modifier.isStatic(it.modifiers)
+            }
+            val unwrap = if (!paired) null else HostCatalog.calls(producer)
+                .filter { it.type().stringValue() == "()Lcom/xuncorp/voxzen/data/entity/ArtistWithTracks;" }
+                .map(HostCatalog::resolve).distinct().single()
             return ArtistSongSearchBinding(
-                producer, captured(owner), captured(List::class.java), captured(CharSequence::class.java),
+                producer, if (paired) null else captured(owner), unwrap,
+                captured(if (paired) Pair::class.java else List::class.java),
+                captured(if (paired) Any::class.java else CharSequence::class.java),
                 groupTracks, mode.getField(field.name().stringValue())
             )
         }

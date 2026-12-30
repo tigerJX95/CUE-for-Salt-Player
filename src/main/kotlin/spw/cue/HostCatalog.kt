@@ -26,10 +26,11 @@ internal object HostCatalog {
     val media by lazy { type("com.xuncorp.pisces.PiscesMediaItem") }
 
     private val markers = listOf(
+        HostPlaybackPainter.MARKER,
         "AlbumContentScreen.kt:", "TrackLazyColumn (TrackLazyColumn.kt:", "SelectableLazyColumn (SelectableLazyColumn.kt:", "TrackScreen (TrackScreen.kt:",
         "toPiscesMediaItem", "AlbumCover (AlbumCover.kt:", "ArtistCoverImage (ArtistCoverImage.kt:",
         "TrackItemContent (TrackItem.kt:", "GoToNowPlaying (GoToNowPlaying.kt:",
-        "TrackPage (ArtistContentScreen.kt:", "ArtistContentScreen (ArtistContentScreen.kt:", "ArtistWithTracks",
+        "ArtistScreen (ArtistScreen.kt:", "TrackPage (ArtistContentScreen.kt:", "ArtistContentScreen (ArtistContentScreen.kt:", "ArtistWithTracks",
         "MiniPlayer (MiniPlayerContent.kt:", "MiniPlayerCoverItem (MiniPlayerCoverItem.kt:",
         "MiniPlayerControl (MiniPlayerControl.kt:", "MiniTimeSeekbar (MiniTime.kt:", "MiniTimeText (MiniTime.kt:",
         "MainWindow (MainWindow.kt:", "updateMainWindowVisible", "Failed to update taskbar progress",
@@ -38,13 +39,19 @@ internal object HostCatalog {
     )
     private val index by lazy { scan() }
 
-    fun prepare() { index.size }
+    fun prepare() { HostUiCompatibility.requireBinding() }
+
+    fun classBytes(type: Class<*>): ByteArray {
+        val internal = type.name.replace('.', '/')
+        val bytes = type.getResourceAsStream("/$internal.class")?.use { it.readNBytes(262_145) }
+        check(bytes != null && bytes.size <= 262_144) { "无法读取宿主类 ${type.simpleName}" }
+        return bytes
+    }
 
     private val models = object : ClassValue<ClassModel>() {
         override fun computeValue(type: Class<*>): ClassModel {
             val internal = type.name.replace('.', '/')
-            val bytes = type.getResourceAsStream("/$internal.class")?.use { it.readNBytes(262_145) }
-            check(bytes != null && bytes.size <= 262_144) { "无法读取宿主类 ${type.simpleName}" }
+            val bytes = classBytes(type)
             return ClassFile.of().parse(bytes).also { check(it.thisClass().asInternalName() == internal) }
         }
     }
@@ -67,15 +74,11 @@ internal object HostCatalog {
         accessors(media.getConstructor(*Array(6) { String::class.java })).last()
     }
 
-    fun trackListBuilder(list: Method): Method =
-        checkNotNull(list.declaringClass.declaredMethods.singleOrNull { method ->
-            val parameters = method.parameterTypes
-            Modifier.isPrivate(method.modifiers) && Modifier.isStatic(method.modifiers) &&
-                method.returnType == Unit::class.java && parameters.size == 17 &&
-                parameters[0] == List::class.java && parameters[1] == Boolean::class.javaPrimitiveType &&
-                parameters[2] == list.parameterTypes[6] && parameters[3] == Function2::class.java &&
-                parameters[10].name == "com.moriafly.salt.ui.popup.PopupState" && parameters.last().isInterface
-        }) { "无法确认曲目列表构建器" }
+    fun trackListBuilder(list: Method): Method {
+        val binding = HostUiCompatibility.requireBinding()
+        check(list == binding.column) { "曲目列表入口与核验结果不一致" }
+        return binding.builder
+    }
 
     fun code(method: Method): List<CodeElement> = code(method.declaringClass, method.name, method.hostDescriptor())
     fun calls(method: Method): List<InvokeInstruction> = code(method).filterIsInstance<InvokeInstruction>()

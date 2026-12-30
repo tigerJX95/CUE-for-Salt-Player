@@ -18,6 +18,36 @@ import org.junit.rules.TemporaryFolder
 class PlaybackCoverFallbackTest {
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun preserveAlbumLoaderAndScaleDefaultsIndependently() {
+        val provided = Any()
+        assertEquals(0, NativeCoverFallback.coverDefaults(provided, provided))
+        assertEquals(4, NativeCoverFallback.coverDefaults(null, provided))
+        assertEquals(16, NativeCoverFallback.coverDefaults(provided, null))
+        assertEquals(20, NativeCoverFallback.coverDefaults(null, null))
+    }
+
+    @Test fun sameAlbumUsesSourcePathAndRecognizedDiscFoldersOnly() {
+        val album = temp.newFolder("shared").toPath()
+        val first = album.resolve("CD1/part.wav")
+        val second = album.resolve("Disc 2/another.wav")
+        assertEquals(true, PlaybackCoverFallback.sameAlbumFolder(first, first))
+        assertEquals(true, PlaybackCoverFallback.sameAlbumFolder(first, second))
+        assertEquals(false, PlaybackCoverFallback.sameAlbumFolder(null, second))
+        assertEquals(false, PlaybackCoverFallback.sameAlbumFolder(first, album.resolve("bonus/part.wav")))
+        assertEquals(false, PlaybackCoverFallback.sameAlbumFolder(first, album.resolveSibling("other").resolve("CD1/part.wav")))
+    }
+
+    @Test fun onlyEqualRenderedPixelsCanKeepTheArtworkKey() {
+        val bitmap = BufferedImage(3, 2, BufferedImage.TYPE_INT_ARGB)
+        val first = PlaybackCoverPixels.prepare(bitmap)
+        assertEquals(true, first.sameArtwork(first))
+        assertEquals(true, first.sameArtwork(PlaybackCoverPixels.prepare(bitmap)))
+        val rotated = BufferedImage(2, 3, BufferedImage.TYPE_INT_ARGB)
+        assertEquals(false, first.sameArtwork(PlaybackCoverPixels.prepare(rotated)))
+        bitmap.setRGB(2, 1, Color.RED.rgb)
+        assertEquals(false, first.sameArtwork(PlaybackCoverPixels.prepare(bitmap)))
+    }
+
     @Test fun playbackUsesTheDiscAndSharedAlbumArtworkBeforeTheLibraryCache() {
         val album = temp.newFolder("Album").toPath()
         val first = disc(album, "CD1")

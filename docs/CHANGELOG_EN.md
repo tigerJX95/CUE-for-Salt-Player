@@ -2,7 +2,16 @@
 
 [中文](CHANGELOG.md) | [English](CHANGELOG_EN.md)
 
-[v1.4.0 release notes and empty album recovery guide](README_EN.md)
+[v1.5.0 · 2026-12-30 · release notes](README_EN.md)
+
+## v1.4.0 — 2026-12-20
+
+- **Empty albums.** Opening Album Details automatically checks and recovers playable tracks when older removal records have left the whole album empty.
+- **Removal and recovery.** Removing the last CUE track from an audio file includes the full-length entry in the confirmation. Songs, Album Details and playback queues skip removed content. Use “检查残留整轨” to review leftover entries before removing them from the library. [#41](https://github.com/tigerJX95/CUE-for-Salt-Player/issues/41)
+- **Shuffle.** Reimport an audio file to bring its tracks back into the current shuffle session. Previous retraces songs played since the reimport, then draws from the current list.
+- **Selection and context menus.** Valid selections survive list refreshes. Select regular songs and CUE tracks together and confirm removal once through Salt Player’s **Remove from music library** command.
+- **Large libraries.** Repeated clicks in the same list can reuse the prepared queue. Songs and shuffle allocate index space according to the mix of regular songs and CUE tracks.
+- **Diagnostics.** Press **Ctrl+Alt+U** and open Diagnostics to copy selection and shuffle events, a recognition summary or the native interface report. See [How to view, copy and submit diagnostic reports](README_EN.md#how-to-view-copy-and-submit-diagnostic-reports).
 
 ## v1.3.0 — 2026-12-19
 

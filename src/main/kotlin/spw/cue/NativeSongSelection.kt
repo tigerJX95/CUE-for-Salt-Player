@@ -100,11 +100,10 @@ internal class NativeSongSelection private constructor(
 
     fun cueMenuRequest(builder: Method, args: Array<Any?>, selector: Any): NativeCueMenuRequest? {
         val selection = selectedTracks ?: return null
-        if (mixedMenuRoute == null || args.getOrNull(5) !== selector ||
-            builder.parameterTypes.getOrNull(10) != PopupState::class.java ||
-            builder.parameterTypes.getOrNull(11) != MutableState::class.java) return null
-        val state = args[10] as? PopupState ?: return null
-        val anchor = args[11] as? MutableState<*> ?: return null
+        val layout = TrackListLayout.of(builder)
+        if (mixedMenuRoute == null || args.size != layout.count || args[layout.selector] !== selector) return null
+        val state = args[layout.popup] as? PopupState ?: return null
+        val anchor = args[layout.popup + 1] as? MutableState<*> ?: return null
         val currentAnchor = anchor.value
         if (currentAnchor != null && currentAnchor !is PopupMenuAnchor) return null
         val selectionState = this.state(selector) ?: return null

@@ -45,6 +45,14 @@ internal class WindowsCueMedia {
     private val title = writes.getValue(1).also { check(it.type == String::class.java) }
     private val artists = writes.getValue(2).also { check(it.type == Array<String>::class.java) }
 
+    private val cover = writes[8]?.takeIf { it.type == File::class.java }
+
+    fun coverStatus(payload: Any): String = try {
+        if (cover == null) "未知" else windowsCoverStatus(cover.get(payload) as? File)
+    } catch (_: Exception) {
+        "未知"
+    }
+
     fun install(current: () -> Pair<String, CueTrack>?, report: (String) -> Unit): AutoCloseable =
         WorkshopApi.hookRegistrar.hookMethod(
             manager.name, publish.name, publish.parameterTypes.map { it.name }, 50
@@ -54,7 +62,9 @@ internal class WindowsCueMedia {
                 val payload = call.args[1] ?: return@before
                 try {
                     val (sourceTitle, track) = current() ?: return@before
-                    if (applyTrack(payload, sourceTitle, track)) report("已提交第 ${track.number} 轨")
+                    if (applyTrack(payload, sourceTitle, track)) {
+                        report("第 ${track.number} 轨 · 封面=${coverStatus(payload)}")
+                    }
                 } catch (error: Exception) {
                     report("元数据更新失败（${error.javaClass.simpleName}）")
                 }

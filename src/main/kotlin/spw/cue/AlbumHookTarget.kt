@@ -19,8 +19,11 @@ internal class AlbumHookTarget(
 ) {
     data class Track(val id: String, val entity: Any)
 
+    private val layout = TrackListLayout.of(listBuilder)
+    fun page(args: Array<Any?>): Any? = args.getOrNull(layout.selector)
+
     fun albumTracks(args: Array<Any?>): List<Track> {
-        if (!albumDecorator.isInstance(args.getOrNull(2)) || args.getOrNull(1) != false) return emptyList()
+        if (!layout.acceptsAlbum(args, albumDecorator)) return emptyList()
         return trackGroupsIn(args.firstOrNull() as? List<*> ?: return emptyList()).flatten()
     }
 

@@ -27,6 +27,11 @@ internal class PlaybackCoverPixels private constructor(
         }
     }
 
+    // Cached folders normally share a pixel object. Separate CD folders can contain
+    // identical copies. Compare the bounded decoded pixels, never a filename alone.
+    fun sameArtwork(other: PlaybackCoverPixels): Boolean = this === other ||
+        (info.width == other.info.width && info.height == other.info.height && bytes.contentEquals(other.bytes))
+
     fun newBitmap(): Bitmap {
         val bitmap = Bitmap()
         try {

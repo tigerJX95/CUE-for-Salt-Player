@@ -32,10 +32,7 @@ internal class NativeCueShuffle(
     private val boundary = CueShuffleBoundary()
     private val orderedBoundary = CueShuffleBoundary()
     private val hooks = mutableListOf<AutoCloseable>()
-    private data class Pool(
-        val queue: HostCueQueue.Snapshot, val candidates: CueShuffleCandidates, val timelines: Map<Path, AlbumCue>
-    )
-    @Volatile private var pool: Pool? = null
+    @Volatile private var pool: NativeQueuePool? = null
     private var pending: CuePendingTransition? = null
     private val history = ArrayDeque<CueShuffleEntry>()
     private var historyVersion = CueSongOrder.importChanges.value
@@ -56,14 +53,21 @@ internal class NativeCueShuffle(
                             if (mode != "Random" && !CueSongOrder.isOrdered(mode)) return@before
                             val item = host.current.value
                             val id = item?.let { host.id.invoke(it) as? String }
-                            val audio = item?.let { LibraryProbe.localPath(host.path.invoke(it) as? String) }
+                            val audio = item?.let { host.audioPath(it) }
                             CueSongOrder.beforeNavigation(mode, id, audio, if (direction > 0) "下一首" else "上一首", queue::snapshot)
                             if (CueSongOrder.step(mode, id, audio, direction, removed(), ::pause)) {
                                 pending = null
                                 call.setResult(null)
                                 return@before
                             }
-                            if (mode == "Random") CueSessionTrace.add("手动随机 · 转宿主候选=${pool?.candidates?.entries?.size ?: 0}")
+                            if (mode == "Random") {
+                                val currentPool = pool
+                                CueSessionTrace.add(when {
+                                    currentPool == null -> "手动随机 · 队列尚未就绪"
+                                    currentPool.timelines.isEmpty() -> "手动随机 · 交由宿主 音源=${currentPool.queue.sources.size}"
+                                    else -> "手动随机 · 转宿主候选=${currentPool.candidates.entries.size}"
+                                })
+                            }
                             if (isWholeFile(item)) return@before
                             if (mode != "Random" && !atSourceEdge(direction)) return@before
                             if (EventQueue.isDispatchThread()) {
@@ -110,9 +114,14 @@ internal class NativeCueShuffle(
                 report("自然跨碟入口签名不匹配：${error.javaClass.simpleName}")
             }
             scope.launch {
+                // Keep the last physical snapshot during asynchronous discovery. The pool
+                // is intentionally unavailable then, but the cursor may already move.
+                var previous: HostCueQueue.Snapshot? = null
                 combine(queue.flow, revision) { state, rev ->
+                    val mode = playbackMode()
                     val snapshot = try {
-                        if (state != null && playbackMode() in setOf("Random", "Circle", "CircleEnd")) queue.snapshot(state, pool?.queue) else null
+                        if (state != null && (mode == "Random" || mode == "Circle" || mode == "CircleEnd"))
+                            queue.snapshot(state, previous) else null
                     } catch (error: Exception) {
                         report("随机队列读取失败：${error.javaClass.simpleName}")
                         null
@@ -120,7 +129,8 @@ internal class NativeCueShuffle(
                         report("随机队列签名不匹配：${error.javaClass.simpleName}")
                         null
                     }
-                    Triple(snapshot, rev, playbackMode())
+                    previous = snapshot
+                    Triple(snapshot, rev, mode)
                 }.distinctUntilChanged().collectLatest { (snapshot, requestedRevision, requestedMode) ->
                     pool = null
                     pending = null
@@ -153,7 +163,7 @@ internal class NativeCueShuffle(
                             item !== host.current.value || state !== queue.flow.value) return@collect
                         try {
                             val id = host.id.invoke(item) as? String
-                            val path = LibraryProbe.localPath(host.path.invoke(item) as? String)
+                            val path = host.audioPath(item)
                             CueSongOrder.beforeNavigation(playbackMode(), id, path, "队列更新") {
                                 queue.snapshot(state, pool?.queue)
                             }
@@ -212,7 +222,7 @@ internal class NativeCueShuffle(
         val data = pool ?: return false
         val item = host.current.value ?: return false
         val progress = host.progress.value ?: return false
-        val audio = LibraryProbe.localPath(host.path.invoke(item) as? String)
+        val audio = host.audioPath(item)
         val timeline = data.timelines[audio] ?: return false
         val duration = host.duration.invoke(progress) as Long
         val track = cueTrackAt(timeline.tracks, host.position.invoke(progress) as Long, duration) ?: return false
@@ -221,30 +231,15 @@ internal class NativeCueShuffle(
 
     fun refresh() { scope.launch { if (active()) revision.value += 1 } }
 
-    private fun buildPool(snapshot: HostCueQueue.Snapshot, forceRefresh: Boolean): Pool {
+    private fun buildPool(snapshot: HostCueQueue.Snapshot, forceRefresh: Boolean): NativeQueuePool {
         check(active())
-        val library = WorkshopApi.library.getAllTracks().toCompletableFuture().get(15, TimeUnit.SECONDS)
-        val byId = library.associateBy { it.id }
-        val byPath = library.mapNotNull { item -> LibraryProbe.pathOf(item)?.let { it to item } }.toMap()
+        val start = System.nanoTime()
         val paths = snapshot.sources.mapNotNull { it.audio }.distinct()
         if (forceRefresh) parsed.invalidateFolders(paths.mapNotNullTo(mutableSetOf()) { it.parent })
         val cues = CueDiscovery.findAll(paths, parsed, active = active)
-        val entries = mutableListOf<CueShuffleEntry>()
-        val timelines = mutableMapOf<Path, AlbumCue>()
-        for (source in snapshot.sources) {
-            if (!active() || Thread.currentThread().isInterrupted) throw InterruptedException()
-            val item = byId[source.id]?.takeIf { LibraryProbe.pathOf(it) == source.audio } ?: byPath[source.audio]
-            val duration = item?.duration ?: 0L
-            val tracks = cues[source.audio]?.sheet?.tracks.orEmpty().filter { it.audio == source.audio }
-            val playable = tracks.filter { CuePlaybackWindow.from(it, duration) != null }
-            if (playable.isEmpty()) entries += CueShuffleEntry(source.index, source.audio, source.id, null, duration)
-            else {
-                timelines[checkNotNull(source.audio)] = AlbumCue(tracks, duration)
-                entries += playable.map { CueShuffleEntry(source.index, source.audio, source.id, it, duration) }
-            }
-            check(entries.size <= 200_000) { "随机分轨候选过多" }
+        return prepareNativeQueue(snapshot, cues, start, active) {
+            WorkshopApi.library.getAllTracks().toCompletableFuture().get(15, TimeUnit.SECONDS)
         }
-        return Pool(snapshot, CueShuffleCandidates(entries), timelines)
     }
 
     private fun observe(item: Any?, progress: Any?) {
@@ -253,7 +248,7 @@ internal class NativeCueShuffle(
             orderedBoundary.reset()
             return
         }
-        val audio = LibraryProbe.localPath(host.path.invoke(item) as? String)
+        val audio = host.audioPath(item)
         val position = host.position.invoke(progress) as Long
         val duration = host.duration.invoke(progress) as Long
         val mode = playbackMode()
@@ -273,11 +268,12 @@ internal class NativeCueShuffle(
             return
         }
         val data = pool ?: return
+        if (data.timelines.isEmpty()) return
         val timeline = data.timelines[audio]
         val actualTrack = cueTrackAt(timeline?.tracks.orEmpty(), position, duration)
         if (pending?.blocks(audio, actualTrack) == true) return
         pending = null
-        if (!randomMode() || timeline == null) { boundary.reset(); return }
+        if (mode != "Random" || timeline == null) { boundary.reset(); return }
         val ended = boundary.observe(item, timeline.tracks, position, duration,
             PlaybackProbe.lastSeek?.observedAt, PlaybackProbe.playing, speed = queue.speed())
         if (ended != null) request(1, ended)
@@ -286,7 +282,7 @@ internal class NativeCueShuffle(
     private fun navigationCursor(mode: String?, action: String): CueSongOrder.Cursor? {
         val item = host.current.value ?: return null
         val id = host.id.invoke(item) as? String
-        val path = LibraryProbe.localPath(host.path.invoke(item) as? String)
+        val path = host.audioPath(item)
         CueSongOrder.beforeNavigation(mode, id, path, action, queue::snapshot)
         val current = CueSongOrder.current(mode, id, path)
         if (mode == "Random") CueSessionTrace.add("$action · 歌曲页=${current?.rows?.size ?: 0}")
@@ -295,13 +291,13 @@ internal class NativeCueShuffle(
 
     private fun orderedCursor(
         mode: String?, item: Any? = host.current.value,
-        audio: Path? = item?.let { LibraryProbe.localPath(host.path.invoke(it) as? String) }
+        audio: Path? = item?.let { host.audioPath(it) }
     ): CueSongOrder.Cursor? = item?.let { CueSongOrder.current(mode, host.id.invoke(it) as? String, audio) }
 
     private fun isWholeFile(item: Any?): Boolean {
         if (item == null || !CueSongOrder.isWholeFile(host.id.invoke(item) as? String)) return false
         val indexed = pool ?: return true
-        val audio = LibraryProbe.localPath(host.path.invoke(item) as? String) ?: return true
+        val audio = host.audioPath(item) ?: return true
         // An explicitly selected CUE image plays in full. An ordinary song can shuffle to any visible segment.
         return audio in indexed.timelines
     }
@@ -319,7 +315,7 @@ internal class NativeCueShuffle(
         if (!active() || mode !in setOf("Random", "Circle", "CircleEnd") || !queue.matches(data.queue)) return false
         val item = host.current.value ?: return false
         if (isWholeFile(item)) return false
-        val audio = LibraryProbe.localPath(host.path.invoke(item) as? String)
+        val audio = host.audioPath(item)
         val progress = host.progress.value ?: return false
         val actualTrack = data.timelines[audio]?.let {
             cueTrackAt(it.tracks, host.position.invoke(progress) as Long, host.duration.invoke(progress) as Long)

@@ -64,7 +64,8 @@ internal class SongHookTarget private constructor(
         val callbacks = nativeList.declaringClass.declaredMethods.filter { method ->
             val types = method.parameterTypes
             val playsTrack = method.returnType == Unit::class.java &&
-                types.contentEquals(arrayOf(List::class.java, HostCatalog.track, Boolean::class.javaPrimitiveType))
+                (types.contentEquals(arrayOf(List::class.java, HostCatalog.track, Boolean::class.javaPrimitiveType)) ||
+                    types.contentEquals(arrayOf(List::class.java, Boolean::class.javaPrimitiveType, HostCatalog.track)))
             val startsQueue = method.returnType == Void.TYPE && types.size == 2 && types[0] == List::class.java &&
                 types[1].isEnum && types[1].enumConstants.map { (it as Enum<*>).name }.toSet() ==
                 setOf("Circle", "CircleEnd", "RepeatOne", "Random")
@@ -75,7 +76,7 @@ internal class SongHookTarget private constructor(
                         it.type().stringValue() == "(Ljava/util/List;I)V"
                 }
         }
-        check(callbacks.size == 2) { "无法定位歌曲页点播入口" }
+        check(callbacks.size == 2 && callbacks.count { it.parameterCount == 3 } == 1) { "无法定位歌曲页点播入口" }
         return callbacks
     }
 

@@ -23,10 +23,10 @@ internal object CueLyrics {
     private data class TrackName(val number: Int, val title: String)
     private data class LyricFile(val path: Path, val number: Int, val title: String? = null, val artist: String? = null)
 
-    fun load(media: MediaItem): String? {
+    fun load(media: MediaItem, selected: CueTrack? = null): String? {
         val audio = LibraryProbe.pathOf(media) ?: return null
         return try {
-            load(audio, media.duration.takeIf { it > 0 })
+            load(audio, media.duration.takeIf { it > 0 }, selected)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             null
@@ -42,13 +42,22 @@ internal object CueLyrics {
         }
     }
 
-    private fun load(audio: Path, duration: Long?): String? {
+    fun affects(track: CueTrack, path: Path): Boolean {
+        val name = path.fileName.toString()
+        if (path.parent != track.audio.parent || !name.endsWith(".lrc", ignoreCase = true)) return false
+        val stem = track.audio.resolveSibling(track.audio.fileName.toString().substringBeforeLast('.'))
+        val file = parseFileName(path, name.dropLast(4), stem) ?: return false
+        return file.number == track.number && (file.title == null || file.title == normalize(track.title))
+    }
+
+    private fun load(audio: Path, duration: Long?, selected: CueTrack?): String? {
         if (Thread.currentThread().isInterrupted || !Files.isRegularFile(audio)) return null
         val audioStem = audio.resolveSibling(audio.fileName.toString().substringBeforeLast('.'))
         val files = mutableMapOf<Int, MutableList<LyricFile>>()
         val cue = CueDiscovery.findForLyrics(audio) { path ->
             val base = path.fileName.toString().dropLast(4)
             val file = parseFileName(path, base, audioStem) ?: return@findForLyrics false
+            if (selected != null && file.number != selected.number) return@findForLyrics false
             if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) return@findForLyrics false
             files.getOrPut(file.number, ::mutableListOf).add(file)
         } ?: return null
@@ -60,7 +69,7 @@ internal object CueLyrics {
         var timelineSize = 0
         for (track in tracks) {
             if (Thread.currentThread().isInterrupted) return null
-            if (track.audio != audio) continue
+            if (track.audio != audio || (selected != null && !track.matchesPlaybackTrack(selected))) continue
             val candidates = files[track.number] ?: continue
             val file = if (candidates.size == 1 && candidates[0].title == null) {
                 candidates[0].path
@@ -156,7 +165,7 @@ internal object CueLyrics {
     }
 
     private fun normalize(name: String): String =
-        spaces.replace(Normalizer.normalize(name, Normalizer.Form.NFC), " ").trim().lowercase(Locale.ROOT)
+        spaces.replace(Normalizer.normalize(name, Normalizer.Form.NFC).replace('’', '\''), " ").trim().lowercase(Locale.ROOT)
 
     private fun read(path: Path): String? {
         val bytes = try {

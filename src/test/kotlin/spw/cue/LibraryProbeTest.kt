@@ -702,6 +702,75 @@ class LibraryProbeTest {
         assertTrue(steam.playbackExclusions().isEmpty())
     }
 
+    @Test fun ordinaryAlbumHidesBothActionsForOneOrSeveralSongs() {
+        val files = (1..3).map { item(temp.newFile("song$it.flac").toPath(), "id$it") }
+        val host = Host(null, files)
+        WorkshopApi.instance = host
+        val ids = files.map { it.id }
+        for (list in listOf(ids, ids.take(1))) {
+            val result = LibraryProbe.findAlbumPage(list) { true }
+            assertTrue(!result.showActions && !result.recoverable && result.matches.isEmpty())
+        }
+        assertEquals(ids + ids.take(1), host.queriedIds)
+    }
+
+    @Test fun mixedAlbumShowsActionsWithoutAffectingNeighbouringSongs() {
+        val audio = temp.newFile("disc.wav").toPath()
+        val single = temp.newFile("song.wav").toPath()
+        Files.writeString(audio.resolveSibling("disc.cue"), "FILE disc.wav WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00")
+        WorkshopApi.instance = Host(null, listOf(item(audio, "disc"), item(single, "song")))
+        val mixed = LibraryProbe.findAlbumPage(listOf("song", "disc")) { true }
+        assertTrue(mixed.showActions)
+        assertEquals(setOf("disc"), mixed.matches.keys)
+        assertTrue(!LibraryProbe.findAlbumPage(listOf("song")) { true }.showActions)
+        assertTrue(LibraryProbe.findAlbumPage(listOf("disc")) { true }.showActions)
+    }
+
+    @Test fun invalidCueKeepsDiagnosisAndChangesAreObservedOnRefresh() {
+        val audio = temp.newFile("disc.wav").toPath()
+        val cue = audio.resolveSibling("disc.cue")
+        WorkshopApi.instance = Host(null, listOf(item(audio, "disc")))
+        fun read() = LibraryProbe.findAlbumPage(listOf("disc")) { true }
+        Files.writeString(cue, "invalid sheet")
+        assertTrue(read().let { it.showActions && it.needsDiagnosis && !it.recoverable })
+        Files.writeString(cue, "FILE other.wav WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00")
+        assertTrue(read().needsDiagnosis)
+        Files.writeString(cue, "FILE disc.wav WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00")
+        assertTrue(read().let { it.showActions && !it.needsDiagnosis && it.matches.size == 1 })
+        Files.delete(cue)
+        assertTrue(!read().showActions)
+    }
+
+    @Test fun conflictingSidecarsShowDiagnosisButDoNotCreateTracks() {
+        val audio = temp.newFile("disc.wav").toPath()
+        for (name in listOf("a.cue","b.cue")) {
+            Files.writeString(audio.resolveSibling(name), "FILE disc.wav WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00")
+        }
+        WorkshopApi.instance = Host(null, listOf(item(audio, "disc")))
+        val page = LibraryProbe.findAlbumPage(listOf("disc")) { true }
+        assertTrue(page.showActions && page.needsDiagnosis && page.matches.isEmpty())
+    }
+
+    @Test fun parentSheetWorksWithNumberedDiscsAndOrdinaryBonus() {
+        val root = temp.root.toPath()
+        val cd = Files.createFile(temp.newFolder("CD1").toPath().resolve("image.wav"))
+        val bonus = temp.newFile("song.wav").toPath()
+        Files.writeString(root.resolve("set.cue"), "FILE \"CD1/image.wav\" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00")
+        WorkshopApi.instance = Host(null, listOf(item(cd, "disc"), item(bonus, "bonus")))
+        val page = LibraryProbe.findAlbumPage(listOf("disc", "bonus")) { true }
+        assertTrue(page.showActions)
+        assertEquals(listOf("disc"), page.sources.map { it.trackId })
+        assertTrue(!LibraryProbe.findAlbumPage(listOf("bonus")) { true }.showActions)
+    }
+
+    @Test fun missingOrNonLocalAudioIsNotEvidenceOfACue() {
+        val file = temp.root.toPath().resolve("absent/song.wav")
+        val remote = item(file, "remote").copy(path = "https://example.invalid/song.wav")
+        WorkshopApi.instance = Host(null, listOf(remote, item(file, "gone")))
+        assertTrue(!LibraryProbe.findAlbumPage(listOf("remote", "gone", "absent")) { true }.showActions)
+        assertThrows(InterruptedException::class.java) { LibraryProbe.findAlbumPage(listOf("gone")) { false } }
+    }
+
     private fun item(path: Path, id: String) =
         MediaItem("Test", "", "", "", path.toString(), id = id, duration = 24_000)
 

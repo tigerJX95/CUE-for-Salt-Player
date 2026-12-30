@@ -203,6 +203,52 @@ class EmbeddedFlacCueTest {
         }
     }
 
+    @Test fun scanLimitRetainsBinaryAndResetsOnNextFile() {
+        val scanner = EmbeddedFlacCue.Scanner()
+        val audio = folder.root.toPath().resolve("album.flac")
+        val text = 4 to comments("CUESHEET=" + textCue())
+        val padding = 1 to byteArrayOf()
+        Files.write(audio, flac(5 to binaryCue(), *Array(4095) { padding }, text))
+        assertEquals("TRACK 01", scanner.find(audio)!!.sheet.tracks.first().title)
+        Files.write(audio, flac(*Array(4095) { padding }, text))
+        assertEquals("序曲", scanner.find(audio)!!.sheet.tracks.first().title)
+    }
+
+    @Test fun commentCountIsSharedAcrossBlocksButDoesNotBlockBinary() {
+        val audio = folder.root.toPath().resolve("album.flac")
+        val group = 4 to comments(*Array(32768) { "A=B" })
+        Files.write(audio, flac(group, group, 4 to comments("CUESHEET=" + textCue()), 5 to binaryCue()))
+        assertEquals("TRACK 01", EmbeddedFlacCue.find(audio)!!.sheet.tracks.first().title)
+    }
+
+    @Test fun cueByteBudgetIsPerFileAndUnrelatedPicturesAreSkipped() {
+        val audio = folder.root.toPath().resolve("album.flac")
+        val scanner = EmbeddedFlacCue.Scanner()
+        val remark = 4 to comments("CUESHEET=REM " + "x".repeat(1024 * 1024 - 4))
+        val text = 4 to comments("CUESHEET=" + textCue())
+        Files.write(audio, flac(remark, remark, remark, remark, text))
+        assertNull(scanner.find(audio))
+        Files.write(audio, flac(6 to ByteArray(5 * 1024 * 1024), text))
+        assertEquals("序曲", scanner.find(audio)!!.sheet.tracks.first().title)
+    }
+
+    @Test fun albumDetectionSeesBrokenEmbeddedCueButNotArtworkOrOrdinaryTags() {
+        val audio = folder.root.toPath().resolve("album.flac")
+        fun scan(vararg blocks: Pair<Int,ByteArray>): Pair<Boolean, Boolean> {
+            Files.write(audio, flac(*blocks))
+            var problem = false
+            val issues = mutableMapOf<java.nio.file.Path, CueDiscoveryIssue>()
+            val result = CueDiscovery.findAll(listOf(audio), issues = issues, onCueProblem = { problem = true }) { true }
+            if (problem && result.isEmpty()) assertEquals(CueDiscoveryIssue.UnreadableEmbeddedCue, issues[audio])
+            return (audio in result) to (result.isEmpty() && problem)
+        }
+        assertEquals(false to false, scan(4 to comments("ARTIST=artist"), 6 to ByteArray(32)))
+        assertEquals(false to true, scan(4 to comments("cuesheet=broken")))
+        assertEquals(false to true, scan(5 to ByteArray(20)))
+        assertEquals(true to false, scan(4 to comments("CUESHEET=broken"), 5 to binaryCue()))
+        assertEquals(true to false, scan(4 to comments("CUESHEET=" + textCue())))
+    }
+
     private fun textCue(file: String = "album.flac") = """
         FILE "$file" WAVE
           TRACK 01 AUDIO

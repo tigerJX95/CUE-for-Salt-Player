@@ -109,7 +109,7 @@ internal class NativeSongRange private constructor(
             val read = state.methods.single { it.parameterCount == 0 && it.returnType == Int::class.javaObjectType }
             val write = state.methods.single { it.returnType == Void.TYPE &&
                 it.parameterTypes.contentEquals(arrayOf(Int::class.javaObjectType)) }
-            val pointer = builder.parameterTypes[14]
+            val pointer = builder.parameterTypes[TrackListLayout.of(builder).pointer]
             val range = pointer.methods.single { method ->
                 val types = method.parameterTypes
                 Modifier.isStatic(method.modifiers) && method.returnType == Void.TYPE &&

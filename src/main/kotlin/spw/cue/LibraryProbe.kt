@@ -39,6 +39,16 @@ internal data class AlbumCue(val tracks: List<CueTrack>, val durationMs: Long) {
 
 internal data class AlbumCueSource(val trackId: String, val audio: Path, val cue: AlbumCue)
 
+internal data class AlbumPageCues(
+    val sources: List<AlbumCueSource>,
+    val needsDiagnosis: Boolean
+) {
+    val matches = sources.associate { it.trackId to it.cue }
+    // Keep the unfiltered matches. An entirely removed disc must still offer recovery.
+    val showActions get() = sources.isNotEmpty() || needsDiagnosis
+    val recoverable get() = sources.any { CueRemoval.fullyRemoved(it.cue) }
+}
+
 internal object LibraryProbe {
     private val releaseFileCredit = Regex("""^(.{1,120}?)\s*\.-\.\s*[\[［【]([^\]］】]{1,200})[\]］】]""")
 
@@ -129,9 +139,13 @@ internal object LibraryProbe {
     }
 
     fun findAlbumCueSources(trackIds: List<String>, active: () -> Boolean): List<AlbumCueSource> =
-        resolveAlbumCues(trackIds, active).map { (item, audio, sheet) ->
-            AlbumCueSource(item.id, audio, AlbumCue(sheet.tracks, item.duration))
-        }
+        resolveAlbumCues(trackIds, null, active)
+
+    fun findAlbumPage(trackIds: List<String>, active: () -> Boolean): AlbumPageCues {
+        var problem = false
+        val sources = resolveAlbumCues(trackIds, { problem = true }, active)
+        return AlbumPageCues(sources, sources.isEmpty() && problem)
+    }
 
     fun inspectAlbum(trackIds: List<String>, active: () -> Boolean): ProbeResult {
         val sources = localAlbumSources(trackIds, active)
@@ -154,13 +168,15 @@ internal object LibraryProbe {
     fun albumContainsAudio(trackIds: List<String>, audio: Path, active: () -> Boolean): Boolean =
         albumTracks(trackIds.distinct(), active).any { pathOf(it) == audio }
 
-    private fun resolveAlbumCues(trackIds: List<String>, active: () -> Boolean): List<Triple<MediaItem, Path, CueSheet>> {
+    private fun resolveAlbumCues(
+        trackIds: List<String>, onCueProblem: (() -> Unit)?, active: () -> Boolean
+    ): List<AlbumCueSource> {
         val uniqueSources = localAlbumSources(trackIds, active)
-        val matches = CueDiscovery.findAll(uniqueSources.map { it.second }, active = active)
+        val matches = CueDiscovery.findAll(uniqueSources.map { it.second }, onCueProblem = onCueProblem, active = active)
         return uniqueSources.mapNotNull { (item, audio) ->
             val sheet = matches[audio]?.sheet ?: return@mapNotNull null
             val tracks = sheet.tracks.filter { it.audio == audio }
-            if (tracks.isEmpty()) null else Triple(item, audio, sheet.copy(tracks = tracks))
+            if (tracks.isEmpty()) null else AlbumCueSource(item.id, audio, AlbumCue(tracks, item.duration))
         }
     }
 
