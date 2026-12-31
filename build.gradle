@@ -5,8 +5,8 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose' version '2.4.20'
 }
 
-def releasedVersion = '1.5.0'
-def developmentVersion = '1.5.0'
+def releasedVersion = '1.6.0'
+def developmentVersion = '1.6.0'
 def previewVersion = providers.gradleProperty('previewVersion').orNull
 if (previewVersion == null && developmentVersion != releasedVersion) {
     throw new GradleException("Set previewVersion until the release metadata targets ${developmentVersion}")

@@ -11,14 +11,15 @@ private val noCandidates = CueShuffleCandidates(emptyList())
 
 internal fun prepareNativeQueue(
     snapshot: HostCueQueue.Snapshot, cues: Map<Path, LocatedCue>, start: Long,
-    active: () -> Boolean, loadLibrary: () -> Collection<MediaItem>
+    active: () -> Boolean, plainFlacHits: Int = 0, plainFlacOverflow: Int = 0,
+    loadLibrary: () -> Collection<MediaItem>
 ): NativeQueuePool {
     val discovered = System.nanoTime()
     if (!active() || Thread.currentThread().isInterrupted) throw InterruptedException()
     // Retain the physical snapshot for import acknowledgement. Neither ordered nor
     // random navigation consumes a plugin candidate when there is no CUE timeline.
     if (cues.isEmpty()) {
-        CueSessionTrace.queueDelegated(snapshot.sources.size, discovered - start)
+        CueSessionTrace.queueDelegated(snapshot.sources.size, discovered - start, plainFlacHits, plainFlacOverflow)
         return NativeQueuePool(snapshot, noCandidates, emptyMap())
     }
     var libraryNs: Long? = null
@@ -51,6 +52,6 @@ internal fun prepareNativeQueue(
     val candidates = if (timelines.isEmpty()) noCandidates else CueShuffleCandidates(entries)
     val built = NativeQueuePool(snapshot, candidates, timelines)
     CueSessionTrace.queueBuilt(snapshot.sources.size, cues.size, discovered - start, libraryNs,
-        matched - discovered - (libraryNs ?: 0L), System.nanoTime() - matched)
+        matched - discovered - (libraryNs ?: 0L), System.nanoTime() - matched, plainFlacHits, plainFlacOverflow)
     return built
 }

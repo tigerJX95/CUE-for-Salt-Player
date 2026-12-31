@@ -28,15 +28,20 @@ internal object CueSessionTrace {
 
     private fun ms(ns: Long): String = "${ns / 1_000_000}.${ns / 100_000 % 10}ms"
 
-    fun queueDelegated(sources: Int, discoveryNs: Long) {
+    private fun flacSummary(hits: Int, overflow: Int) =
+        "普通FLAC复用=$hits" + if (overflow > 0) " · 普通FLAC因容量未缓存=$overflow" else ""
+
+    fun queueDelegated(sources: Int, discoveryNs: Long, plainFlacHits: Int = 0, plainFlacOverflow: Int = 0) {
         add("队列准备 · 音源=$sources CUE音源=0 · 识别=${ms(discoveryNs)} " +
-            "读取曲库=跳过 时长匹配=跳过 候选=跳过 · 原生播放", Mark.QUEUE_BUILD)
+            "读取曲库=跳过 时长匹配=跳过 候选=跳过 · 原生播放 · " +
+            flacSummary(plainFlacHits, plainFlacOverflow), Mark.QUEUE_BUILD)
     }
 
     fun queueBuilt(sources: Int, cueFiles: Int, discoveryNs: Long, libraryNs: Long?,
-                   matchingNs: Long, candidatesNs: Long) {
+                   matchingNs: Long, candidatesNs: Long, plainFlacHits: Int = 0, plainFlacOverflow: Int = 0) {
         add("队列准备 · 音源=$sources CUE音源=$cueFiles · 识别=${ms(discoveryNs)} " +
-            "读取曲库=${libraryNs?.let(::ms) ?: "跳过"} 时长匹配=${ms(matchingNs)} 候选=${ms(candidatesNs)}",
+            "读取曲库=${libraryNs?.let(::ms) ?: "跳过"} 时长匹配=${ms(matchingNs)} 候选=${ms(candidatesNs)} " +
+            "· ${flacSummary(plainFlacHits, plainFlacOverflow)}",
             Mark.QUEUE_BUILD)
     }
 

@@ -6,6 +6,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class IssueTemplateContractTest {
+    @Test fun projectHomePagesLinkTheReportFormWithoutListingIndividualIssues() {
+        for (name in listOf("README.md", "README_EN.md")) {
+            val text = Files.readString(Path.of("docs", name))
+            assertTrue(name, "/issues/new" in text)
+            assertFalse(name, Regex("""/issues/\d+|(?<!\w)#\d+\b""").containsMatchIn(text))
+        }
+    }
+
     @Test fun latestReleaseLivesInReadmesAndHistoryContainsOnlyOlderVersions() {
         val version = checkNotNull(System.getProperty("cue.releasedVersion"))
         val versionNumber = """(v\d+\.\d+\.\d+)"""

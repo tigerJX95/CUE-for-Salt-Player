@@ -4,17 +4,12 @@
 
 A desktop Salt Player plugin for external CUE sheets and CUE data embedded in FLAC files. Browse, search, and play individual tracks in Album Details and Songs.
 
-**Current version v1.5.0 · 2026-12-30**
+**Current version v1.6.0 · 2026-12-31**
 
-- **Salt Player compatibility.** Removes the Microsoft Store 1.21.0 startup restriction. The same package targets Windows Microsoft Store, Windows Steam and Linux Steam. Updates lists, selection, context menus, playback, queue insertion and automatic transitions between discs. Retains 1.20.0 support.
-- **Album and artist views.** Restores album counts, grid artwork, detail covers and missing artist portraits. On Salt Player 1.21.0, enable CUE tracks in Songs to show performers from CUE sheets when both artist tags are empty on a library file and the tracks share a performer. This leaves files and library tags unchanged.
-- **Playback and lock screen.** When skipping between discs of the same album on Salt Player 1.21.0, CUE keeps matching fallback artwork visible while updating the source. On Windows, it requests a lock screen refresh after supplying missing artwork.
-- **Local files.** Limits parsing of external CUE files and embedded FLAC metadata. Protects damaged or oversized hide and removal records from being overwritten.
-- **Lyrics.** Each CUE track uses its own lyrics. Switching tracks reloads the matching LRC file. When the folder supports change notifications, adding, editing or deleting that file also refreshes the current track. [#45](https://github.com/tigerJX95/CUE-for-Salt-Player/issues/45) [#46](https://github.com/tigerJX95/CUE-for-Salt-Player/issues/46)
-- **Albums.** Ordinary albums hide both CUE actions. Albums with tracks to show or recover retain the controls. [#43](https://github.com/tigerJX95/CUE-for-Salt-Player/issues/43)
-- **Queues.** Playback reuses unchanged queue entries and limits duration lookups to CUE sources. The diagnostics report queue preparation times. [#48](https://github.com/tigerJX95/CUE-for-Salt-Player/issues/48)
-- **Artwork.** Under OpenGL, playback draws current CUE fallback artwork in an isolated layer. Direct3D 12 retains native drawing. Fixes intermittent artwork loss when opening and closing the player. Delay on first expansion remains under observation. [#44](https://github.com/tigerJX95/CUE-for-Salt-Player/issues/44) [#47](https://github.com/tigerJX95/CUE-for-Salt-Player/issues/47)
-- **Diagnostics.** Press **Ctrl+Alt+U**. See [How to view, copy and submit diagnostic reports](#how-to-view-copy-and-submit-diagnostic-reports).
+- **Replay and reordering.** Replaying or reordering the same files reuses folder groups. Duplicate songs keep their positions in the queue. Each scan checks embedded metadata only once per file.
+- **Regular FLAC files.** After a complete scan finds no embedded CUE, the plugin can reuse that result for 30 seconds. It still checks file attributes and looks for external sheets. Files that leave the queue free up cache space.
+- **Large libraries and multi-disc albums.** The plugin checks every source even when a queue exceeds 8,192 paths. Files in the same folder stay together when matching local and shared CUE sheets, even across the cache boundary. Switching queues cancels outdated scans sooner.
+- **Diagnostics.** New counters show how many FLAC checks were reused and how many files exceeded the cache limit. Press **Ctrl+Alt+U**. See [How to view, copy and submit diagnostic reports](#how-to-view-copy-and-submit-diagnostic-reports).
 
 [Version history](CHANGELOG_EN.md)
 
@@ -229,15 +224,15 @@ Album Details and the playback views can also use the shared cover in the album 
 
 ## Compatibility
 
-CUE now allows startup on Microsoft Store 1.21.0. Startup does not depend on a version or distribution allowlist. Native features depend on the host interfaces and granted permissions. The table records verification coverage. Other builds may differ. Removal records remain separate by channel. Storage of hidden tracks is unchanged.
+One package supports all three channels. Startup does not depend on a version or distribution allowlist. Native features depend on the host interfaces and granted permissions. The table records verification coverage. Other builds may differ. Removal records remain separate by channel. Storage of hidden tracks is unchanged.
 
 **Checking UI compatibility.** Press Ctrl+Alt+U and find “兼容检测” under “原生专辑页”. A verified fingerprint of the Songs and shared list classes selects the tested layout. With an unknown fingerprint, CUE checks method signatures, parameter and return types, and the call from Songs to the list. Only a unique, compatible match enables drawing hooks. If you see “保留原生绘制”, native rendering remains in place. Include this line and the version and channel from the report header when reporting the issue.
 
-| Platform | Distribution channel | Salt Player version | v1.5.0 verification |
+| Platform | Distribution channel | Salt Player version | v1.6.0 verification |
 | --- | --- | --- | --- |
-| Windows | Steam | 1.21.0 | In-app tests and host archive checks passed |
-| Windows | Microsoft Store (MS) | 1.21.0 | In-app tests passed |
-| Linux | Steam | 1.21.0 | In-app tests passed |
+| Windows | Steam | 1.21.0 | Host archive checks passed |
+| Windows | Microsoft Store (MS) | 1.21.0 | Simulated startup and channel-specific removal checks passed |
+| Linux | Steam | 1.21.0 | Simulated startup passed |
 | Windows | Steam | 1.20.0 | Host archive checks passed |
 
 ## Diagnostics and limitations
@@ -262,6 +257,8 @@ For artwork issues, include the renderer and whether you changed discs. Keep the
 
 **Check queue preparation time.** If a queue is slow to start, choose 复制多选与随机记录 and look for 队列准备. The line shows the time spent finding CUE tracks, reading the library, matching durations and building candidates. When no CUE matches the current queue, the last three steps show 跳过 and playback stays with Salt Player. These measurements exclude decoding and audio output.
 
+**FLAC counters.** 普通FLAC复用 counts files whose attributes still match, saving another scan of embedded metadata. 普通FLAC因容量未缓存 counts files that were checked but exceeded the cache capacity and will be read again. The cache holds up to 8,192 regular FLAC entries. Reuse does not extend the 30-second limit. Zero reuse on the first scan is normal. After editing an embedded sheet, select 重新识别 CUE in the album view. When reporting a delay, include the first and subsequent 队列准备 entries for the same queue.
+
 **Read the shuffle report.** “历史回退” goes back through playback history. “随机抽取” draws from the current candidates. For automatic transitions, include the lines marked “普通文件结束” (ordinary file end), “分轨文件结束” (end of the CUE audio file) or “分轨边界” (segment boundary). If control returned to Salt Player (“交还宿主”), mention which track actually played next.
 
 **Save a log file.** When “已复制” appears, press **Ctrl+V** in Notepad or another text editor and save the text as `CUE-diagnostics.txt` in UTF-8. Paste each report before copying another. If an older version lacks the button, select the relevant text and press **Ctrl+C**, or take a screenshot of the affected area.
@@ -279,7 +276,7 @@ Use **JDK 25**. The Gradle Wrapper uses **Gradle 9.8.0**. Run the appropriate co
 | Windows | `build.cmd` |
 | Linux | `bash gradlew clean test plugin` |
 
-The build produces `build/libs/CUE_for_Salt_Player_v1.5.0.spmod`.
+Building v1.6.0 produces `build/libs/CUE_for_Salt_Player_v1.6.0.spmod`. Preview builds use the `previewVersion` specified in `gradle.properties`.
 
 Licensed under the [MIT License](../LICENSE).
 

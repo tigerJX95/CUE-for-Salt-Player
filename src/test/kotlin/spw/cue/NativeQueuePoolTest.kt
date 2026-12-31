@@ -78,6 +78,34 @@ class NativeQueuePoolTest {
         }
     }
 
+    @Test fun plainFlacReuseCountsReachBothDiagnosticPaths() {
+        CueSessionTrace.clear()
+        try {
+            val q = queue(null, disc, null)
+            prepareNativeQueue(q, cues, System.nanoTime(), {true}, 1) { listOf(media(10_000)) }
+            prepareNativeQueue(q, emptyMap(), System.nanoTime(), {true}, 2) { error("unnecessary library read") }
+            val lines = CueSessionTrace.report().lines().filter { "队列准备" in it }
+            assertTrue(lines.first().contains("CUE音源=1") && lines.first().endsWith("普通FLAC复用=1"))
+            assertTrue(lines.last().contains("原生播放") && lines.last().endsWith("普通FLAC复用=2"))
+            assertFalse(lines.any { "disc" in it })
+        } finally { CueSessionTrace.clear() }
+    }
+
+    @Test fun onlyNonzeroOverflowIsReportedForCueAndDelegatedQueues() {
+        CueSessionTrace.clear()
+        try {
+            val q = queue(null, disc, null)
+            prepareNativeQueue(q, cues, System.nanoTime(), {true}, 1, 1) { listOf(media(10_000)) }
+            prepareNativeQueue(q, emptyMap(), System.nanoTime(), {true}, 1, 2) { error("unnecessary read") }
+            val lines = CueSessionTrace.report().lines().filter { "队列准备" in it }
+            assertTrue(lines.first().endsWith("普通FLAC复用=1 · 普通FLAC因容量未缓存=1"))
+            assertTrue(lines.last().endsWith("普通FLAC复用=1 · 普通FLAC因容量未缓存=2"))
+            assertFalse(lines.any { "disc" in it || "音乐" in it })
+            ordinary(queue(null, disc))
+            assertFalse(CueSessionTrace.report().lines().last { "队列准备" in it }.contains("因容量未缓存"))
+        } finally { CueSessionTrace.clear() }
+    }
+
     @Test fun delegatedDiagnosticsReportSkippedWorkWithoutSongData() {
         CueSessionTrace.clear()
         try {
