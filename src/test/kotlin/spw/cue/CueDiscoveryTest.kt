@@ -237,6 +237,211 @@ class CueDiscoveryTest {
         assertEquals(mapOf(local to CueDiscoveryIssue.NoMatchingTracks), issues)
     }
 
+    @Test fun obsoleteLargeInputsStopWhileGroupingAndDoNotDiscardThePreviousScan() {
+        val audio = folder().resolve("album.wav")
+        cue("album.cue", "album.wav")
+        val cache = CueDiscovery.ParsedCueCache()
+        fun current() = CueDiscovery.findAll(listOf(audio), cache) { true }.getValue(audio)
+        val before = current()
+        var reads = 0
+        val obsolete = object : AbstractList<Path>() {
+            override val size = 100_000
+            override fun get(index: Int): Path {
+                reads++
+                return audio
+            }
+        }
+        assertThrows(InterruptedException::class.java) {
+            CueDiscovery.findAll(obsolete, cache) { reads < 10 }
+        }
+        assertTrue("obsolete queue consumed $reads paths", reads in 10..266)
+        assertSame(before, current())
+    }
+
+    @Test fun ordinaryWavStillChecksTheDiscParentButNeverAnUnrelatedDirectory() {
+        val dir = Files.createDirectory(folder().resolve("CD1"))
+        val audio = dir.resolve("track.wav")
+        val ordinary = Files.createDirectory(folder().resolve("bonus")).resolve("track.wav")
+        val parent = cue("album.cue", "CD1/track.wav")
+        val inputs = listOf(ordinary, audio, audio, ordinary, Path.of("relative.wav"))
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        fun scan() = CueDiscovery.findAll(inputs, cache) { true }
+        assertEquals(setOf(audio), scan().keys)
+        assertEquals(parent, scan().getValue(audio).path)
+        Files.delete(parent)
+        assertTrue(scan().isEmpty())
+        val sidecar = Files.writeString(ordinary.resolveSibling("track.cue"),
+            "FILE track.wav WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00")
+        assertEquals(setOf(ordinary), scan().keys)
+        assertEquals(sidecar, scan().getValue(ordinary).path)
+    }
+
+    @Test fun playbackLayoutRequiresTheExactDistinctPathSetAndHasBounds() {
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        val a = folder().resolve("a.wav")
+        val b = folder().resolve("b.wav")
+        val paths = MutableList(64) { if (it % 2 == 0) a else b }
+        val initial = cache.layout(paths) { true }
+        assertSame(initial, cache.layout(paths.map { Path.of(it.toString()) }) { true })
+        paths.reverse()
+        val reversed = cache.layout(paths) { true }
+        assertSame(initial, reversed)
+        assertEquals(listOf(a, b), initial.folders.getValue(folder()).files)
+        paths[63] = b
+        assertSame(reversed, cache.layout(paths) { true })
+        paths.fill(b)
+        val onlyB = cache.layout(paths) { true }
+        assertTrue(reversed !== onlyB)
+        assertEquals(listOf(b), onlyB.folders.getValue(folder()).files)
+        paths[0] = a
+        assertTrue(onlyB !== cache.layout(paths) { true })
+        assertTrue(!cache.layout(paths.take(63)) { true }.reusable)
+        assertTrue(cache.layout(List(8192) { a }) { true }.reusable)
+        assertTrue(!cache.layout(List(8193) { a }) { true }.reusable)
+        assertTrue(!CueDiscovery.ParsedCueCache().layout(paths) { true }.reusable)
+    }
+
+    @Test fun playbackLayoutSeesLocalSharedAndConflictingSidecarsWithoutChangingTheQueue() {
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        val disc = Files.createDirectory(folder().resolve("CD1"))
+        val track = disc.resolve("image.wav")
+        val bonus = folder().resolve("bonus.wav")
+        val paths = List(80) { if (it == 1) track else bonus }
+        fun scan() = CueDiscovery.findAll(paths, cache) { true }
+        assertTrue(scan().isEmpty())
+        val shared = cue("disc.cue", "CD1/image.wav")
+        val extra = cue("bonus.CUE", "bonus.wav")
+        assertEquals(mapOf(track to shared, bonus to extra), scan().mapValues { it.value.path })
+        val local = Files.writeString(disc.resolve("local.cue"), "FILE image.wav WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00")
+        assertEquals(local, scan().getValue(track).path)
+        val conflict = Files.copy(local, disc.resolve("other.cue"))
+        assertEquals(setOf(bonus), scan().keys)
+        Files.delete(conflict)
+        Files.delete(local)
+        Files.delete(extra)
+        assertEquals(shared, scan().getValue(track).path)
+        Files.delete(shared)
+        assertTrue(scan().isEmpty())
+    }
+
+    @Test fun cancelledComparisonLeavesTheLastCompleteLayoutIntact() {
+        val paths = List(1024) { folder().resolve("$it.wav") }
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        val layout = cache.layout(paths) { true }
+        var checks = 0
+        assertThrows(InterruptedException::class.java) {
+            cache.layout(paths) { ++checks < 2 }
+        }
+        assertEquals(2, checks)
+        assertSame(layout, cache.layout(paths) { true })
+    }
+
+    @Test fun reorderedAndRepeatedPathsUseCurrentSlotsAndNeverPublishARemovedPath() {
+        val a = folder().resolve("a.wav")
+        val b = folder().resolve("b.wav")
+        val c = folder().resolve("c.wav")
+        cue("a.cue", "a.wav")
+        cue("b.cue", "b.wav")
+        cue("c.cue", "c.wav")
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        val audio = MutableList(80) { if (it == 0) a else b }
+        fun checkQueue() {
+            val found = CueDiscovery.findAll(audio, cache) { true }
+            assertEquals(audio.toSet(), found.keys)
+            val sources = audio.mapIndexed { i, path -> HostCueQueue.Source(i, Any(), "id$i", path) }
+            val snapshot = HostCueQueue.Snapshot(sources.map { it.media }, sources)
+            val pool = prepareNativeQueue(snapshot, found, System.nanoTime(), { true }) {
+                sources.map { s ->
+                    com.xuncorp.spw.workshop.api.PlaybackExtensionPoint.MediaItem(
+                        "Song", "", "", "", s.audio.toString(), id = s.id, duration = 10_000)
+                }
+            }
+            // Physical queue positions are preserved. Shuffle deliberately uses
+            // only the first live occurrence of each distinct CUE segment.
+            assertEquals(audio, pool.queue.sources.map { it.audio })
+            val unique = audio.distinct()
+            assertEquals(unique.map { audio.indexOf(it) }, pool.candidates.entries.map { it.sourceIndex })
+            assertEquals(unique, pool.candidates.entries.map { it.track?.audio })
+        }
+        checkQueue()
+        audio.reverse()
+        checkQueue()
+        audio[8] = a
+        checkQueue()
+        audio[8] = c
+        audio[79] = b
+        checkQueue()
+        audio.fill(b)
+        checkQueue()
+    }
+
+    @Test fun oversizedQueueKeepsABoundedIndexAndNeverRetainsTheRemainder() {
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        val root = folder()
+        val audio = List(8_192) { root.resolve("dir${it / 10}/$it.flac") }
+        val stable = audio.first().parent
+        val last = audio.last().parent
+        val extra = last.resolve("extra.wav")
+        val tail = root.resolve("extra/bonus.flac")
+        val before = cache.layout(audio) { true }
+        val first = cache.layout(audio + listOf(extra, tail)) { true }
+        assertTrue(!first.reusable)
+        assertSame(before.folders[stable], first.folders[stable])
+        assertEquals(listOf(audio[8190], audio[8191], extra), first.folders.getValue(last).files)
+        val reversed = cache.layout(listOf(tail) + audio.asReversed()) { true }
+        assertSame(before.folders[last], reversed.folders[last])
+        assertEquals(listOf(audio[8190], audio[8191]), reversed.folders.getValue(last).files)
+        assertSame(before, cache.layout(audio) { true })
+        assertTrue(tail.parent !in before.folders)
+        // Equal total length, but one indexed file was replaced by a duplicate.
+        val replacement = audio.drop(1) + listOf(audio.last(), tail)
+        val after = cache.layout(replacement) { true }
+        assertEquals(replacement.toSet(), after.folders.values.flatMap { it.files }.toSet())
+        assertTrue(audio.first() !in after.folders.getValue(stable).files)
+    }
+
+    @Test fun combinedFoldersRefreshSidecarsAndDiscParentsOnBothSidesOfTheLimit() {
+        val root = folder()
+        val disc = Files.createDirectory(root.resolve("CD1"))
+        val extraDisc = Files.createDirectory(root.resolve("CD2"))
+        val audio = root.resolve("a.wav")
+        val bonus = root.resolve("b.wav")
+        val image = disc.resolve("image.wav")
+        val second = extraDisc.resolve("other.wav")
+        val paths = MutableList(8_192) { if (it == 1) image else audio }
+        paths.addAll(listOf(bonus, second))
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        fun scan() = CueDiscovery.findAll(paths, cache) { true }.mapValues { it.value.path }
+        assertTrue(scan().isEmpty())
+        val a = cue("a.cue", "a.wav")
+        val b = cue("b.cue", "b.wav")
+        val parent1 = cue("one.cue", "CD1/image.wav")
+        val parent2 = cue("two.cue", "CD2/other.wav")
+        assertEquals(mapOf(audio to a, bonus to b, image to parent1, second to parent2), scan())
+        paths.reverse()
+        val local = Files.writeString(extraDisc.resolve("local.cue"),
+            "FILE other.wav WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00")
+        assertEquals(local, scan()[second])
+        paths.remove(bonus)
+        Files.delete(local)
+        assertEquals(mapOf(audio to a, image to parent1, second to parent2), scan())
+        paths.remove(image)
+        assertEquals(mapOf(audio to a, second to parent2), scan())
+    }
+
+    @Test fun cancelledLargeLayoutCannotPublishItsPartialGrouping() {
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        val paths = List(8_192) { folder().resolve("$it.wav") }
+        val previous = cache.layout(paths) { true }
+        val expanded = paths + List(650) { folder().resolve("other/$it.wav") }
+        var calls = 0
+        assertThrows(InterruptedException::class.java) {
+            cache.layout(expanded) { ++calls < 34 }
+        }
+        assertSame(previous, cache.layout(paths) { true })
+        assertEquals(2, cache.layout(expanded) { true }.folders.size)
+    }
+
     private fun folder(): Path = temp.root.toPath()
 
     private fun cue(name: String, audioName: String, charset: Charset = Charsets.UTF_8): Path =

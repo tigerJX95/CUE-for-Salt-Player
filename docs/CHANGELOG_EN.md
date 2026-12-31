@@ -2,7 +2,19 @@
 
 [中文](CHANGELOG.md) | [English](CHANGELOG_EN.md)
 
-[v1.5.0 · 2026-12-30 · release notes](README_EN.md)
+[v1.6.0 · 2026-12-31 · release notes](README_EN.md)
+
+## v1.5.0 — 2026-12-30
+
+- **Salt Player compatibility.** Removes the Microsoft Store 1.21.0 startup restriction. The same package targets Windows Microsoft Store, Windows Steam and Linux Steam. Updates lists, selection, context menus, playback, queue insertion and automatic transitions between discs. Retains 1.20.0 support.
+- **Album and artist views.** Restores album counts, grid artwork, detail covers and missing artist portraits. On Salt Player 1.21.0, enable CUE tracks in Songs to show performers from CUE sheets when both artist tags are empty on a library file and the tracks share a performer. This leaves files and library tags unchanged.
+- **Playback and lock screen.** When skipping between discs of the same album on Salt Player 1.21.0, CUE keeps matching fallback artwork visible while updating the source. On Windows, it requests a lock screen refresh after supplying missing artwork.
+- **Local files.** Limits parsing of external CUE files and embedded FLAC metadata. Protects damaged or oversized hide and removal records from being overwritten.
+- **Lyrics.** Each CUE track uses its own lyrics. Switching tracks reloads the matching LRC file. When the folder supports change notifications, adding, editing or deleting that file also refreshes the current track.
+- **Albums.** Ordinary albums hide both CUE actions. Albums with tracks to show or recover retain the controls.
+- **Queues.** Playback reuses unchanged queue entries and limits duration lookups to CUE sources. The diagnostics report queue preparation times.
+- **Artwork.** Under OpenGL, playback draws current CUE fallback artwork in an isolated layer. Direct3D 12 retains native drawing. Fixes intermittent artwork loss when opening and closing the player.
+- **Diagnostics.** Press **Ctrl+Alt+U**. See [How to view, copy and submit diagnostic reports](README_EN.md#how-to-view-copy-and-submit-diagnostic-reports).
 
 ## v1.4.0 — 2026-12-20
 

@@ -10,6 +10,7 @@ import java.nio.file.attribute.FileTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotSame
 import org.junit.Rule
 import org.junit.Test
@@ -247,6 +248,337 @@ class EmbeddedFlacCueTest {
         assertEquals(false to true, scan(5 to ByteArray(20)))
         assertEquals(true to false, scan(4 to comments("CUESHEET=broken"), 5 to binaryCue()))
         assertEquals(true to false, scan(4 to comments("CUESHEET=" + textCue())))
+    }
+
+    @Test fun ordinaryFlacReuseIsQueueOnlyAndExpiresEvenWithFrequentHits() {
+        val audio = Files.write(folder.root.toPath().resolve("album.flac"), flac(4 to comments("TITLE=Ordinary")))
+        var now = 0L
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true) { now }
+        val songs = CueDiscovery.ParsedCueCache()
+        fun scan(c: CueDiscovery.ParsedCueCache = cache): Int {
+            assertEquals(emptyMap<Any, Any>(), CueDiscovery.findAll(listOf(audio), c) { true })
+            return c.plainFlacHits
+        }
+        assertEquals(0, scan())
+        assertEquals(0, scan(songs))
+        assertEquals(0, scan(songs))
+        now = 29_999_999_999L
+        assertEquals(1, scan())
+        now++
+        assertEquals(0, scan())
+        assertEquals(1, scan())
+        CueDiscovery.findAll(emptyList(), cache) { true }
+        assertEquals(0, scan())
+    }
+
+    @Test fun queueAlwaysDiscoversNewSidecarsAndSharedDiscSheetsBeforePlainFlacReuse() {
+        val root = folder.root.toPath()
+        val audio = Files.write(folder.newFolder("CD1").toPath().resolve("album.flac"), flac(4 to comments("TITLE=A")))
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        fun scan() = CueDiscovery.findAll(listOf(audio), cache) { true }[audio]?.path
+        assertNull(scan())
+        assertNull(scan())
+        assertEquals(1, cache.plainFlacHits)
+        val shared = Files.writeString(root.resolve("disc.cue"), textCue("CD1/album.flac"))
+        assertEquals(shared, scan())
+        val local = Files.writeString(audio.resolveSibling("album.cue"), textCue())
+        assertEquals(local, scan())
+        Files.delete(local)
+        assertEquals(shared, scan())
+        Files.delete(shared)
+        assertNull(scan())
+        assertEquals(0, cache.plainFlacHits)
+    }
+
+    @Test fun queueChecksChangedFlacStampsAndDropsMissingFilesBeforeReimport() {
+        val audio = folder.root.toPath().resolve("album.flac")
+        val ordinary = flac(4 to comments("TITLE=Plain"))
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        fun scan() = CueDiscovery.findAll(listOf(audio), cache) { true }[audio]?.sheet?.tracks?.size
+        Files.write(audio, ordinary)
+        assertNull(scan())
+        Files.setLastModifiedTime(audio, FileTime.fromMillis(1_700_000_000_000))
+        assertNull(scan())
+        assertEquals(0, cache.plainFlacHits)
+        Files.write(audio, flac(5 to binaryCue()))
+        assertEquals(2, scan())
+        Files.write(audio, ordinary)
+        assertNull(scan())
+        Files.delete(audio)
+        assertNull(scan())
+        assertEquals(false, cache.hasPlainFlac(audio))
+        Files.write(audio, flac(4 to comments("CUESHEET=" + textCue())))
+        assertEquals(2, scan())
+    }
+
+    @Test fun sameStampEditsAreVisibleOnRefreshOrDiagnosticScan() {
+        val audio = folder.root.toPath().resolve("album.flac")
+        val tagged = flac(4 to comments("CUESHEET=" + textCue()))
+        val ordinary = flac(4 to comments("OTHERKEY=" + textCue()))
+        assertEquals(ordinary.size, tagged.size)
+        for (manual in listOf(true, false)) {
+            val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+            Files.write(audio, ordinary)
+            val time = Files.getLastModifiedTime(audio)
+            assertNull(CueDiscovery.findAll(listOf(audio), cache) { true }[audio])
+            Files.write(audio, tagged)
+            Files.setLastModifiedTime(audio, time)
+            if (manual) cache.invalidateFolders(setOf(audio.parent))
+            val result = CueDiscovery.findAll(listOf(audio), cache, issues = if (manual) null else mutableMapOf()) { true }
+            assertEquals(2, result.getValue(audio).sheet.tracks.size)
+            assertEquals(0, cache.plainFlacHits)
+        }
+    }
+
+    @Test fun truncatedBrokenAndBudgetLimitedMetadataAreRetriedWithIdenticalStamps() {
+        val audio = folder.root.toPath().resolve("album.flac")
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        val valid = flac(4 to comments("CUESHEET=" + textCue()))
+        val badLength = valid.copyOf().also { ByteBuffer.wrap(it).order(LITTLE_ENDIAN).putInt(54, valid.size) }
+        val invalid = listOf(
+            byteArrayOf(), valid.copyOf(41), valid.copyOf(valid.size - 1), badLength,
+            flac(4 to comments("CUESHEET=")), flac(4 to comments("cuesheet=bad")), flac(5 to ByteArray(8)),
+            flac(4 to comments("CUESHEET=" + "x".repeat(1_048_577))),
+            flac(*Array(4096) { 1 to byteArrayOf() }, 4 to comments("CUESHEET=" + textCue())),
+            flac(4 to comments(*Array(65_536) { "K=V" }), 4 to comments("CUESHEET=" + textCue()))
+        )
+        fun scan() = CueDiscovery.findAll(listOf(audio), cache) { true }[audio]
+        for (data in invalid) {
+            Files.write(audio, data)
+            assertNull(scan())
+            assertNull(scan())
+            assertEquals(0, cache.plainFlacHits)
+            assertEquals(false, cache.hasPlainFlac(audio))
+        }
+        Files.write(audio, badLength)
+        val originalTime = Files.getLastModifiedTime(audio)
+        assertNull(scan())
+        Files.write(audio, valid)
+        Files.setLastModifiedTime(audio, originalTime)
+        assertEquals(2, scan()!!.sheet.tracks.size)
+    }
+
+    @Test fun plainResultsDoNotLeakAcrossFilesOrConcealBrokenCueDiagnostics() {
+        val dir = folder.root.toPath()
+        val first = Files.write(dir.resolve("first.flac"), flac(4 to comments("TITLE=Example")))
+        val broken = Files.write(dir.resolve("broken.flac"), flac(4 to comments("CUESHEET=bad")))
+        val last = Files.write(dir.resolve("last.flac"), flac(5 to binaryCue()))
+        val files = listOf(first, broken, last)
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        for (order in listOf(files, files.reversed())) {
+            assertEquals(setOf(last), CueDiscovery.findAll(order, cache) { true }.keys)
+        }
+        assertEquals(1, cache.plainFlacHits)
+        val issues = mutableMapOf<java.nio.file.Path, CueDiscoveryIssue>()
+        CueDiscovery.findAll(files, cache, issues) { true }
+        assertEquals(mapOf(broken to CueDiscoveryIssue.UnreadableEmbeddedCue), issues)
+        assertEquals(0, cache.plainFlacHits)
+    }
+
+    @Test fun identicalSizeAndMtimeCannotHideAnEmbeddedSheetPastTheOriginalDeadline() {
+        val audio = folder.root.toPath().resolve("album.flac")
+        val ordinary = flac(4 to comments("OTHERKEY=" + textCue()))
+        val tagged = flac(4 to comments("CUESHEET=" + textCue()))
+        assertEquals(ordinary.size, tagged.size)
+        var now = 1L
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true) { now }
+        fun scan() = CueDiscovery.findAll(listOf(audio), cache) { true }[audio]
+        Files.write(audio, ordinary)
+        val original = Files.getLastModifiedTime(audio)
+        assertNull(scan())
+        now += 29_999_999_999L
+        assertNull(scan())
+        assertEquals(1, cache.plainFlacHits)
+        Files.write(audio, tagged)
+        Files.setLastModifiedTime(audio, original)
+        now++
+        assertEquals(2, scan()!!.sheet.tracks.size)
+        assertEquals(0, cache.plainFlacHits)
+    }
+
+    @Test fun aFullPreviousQueueDoesNotBlockNewFilesOnTheFirstScan() {
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true) { 0L }
+        val bytes = flac(4 to comments("TITLE=Example"))
+        val root = folder.root.toPath()
+        val dirs = List(9) { Files.createDirectory(root.resolve("batch-$it")) }
+        val all = List(8_448) { i -> Files.write(dirs[i / 1_024].resolve("$i.flac"), bytes) }
+        val old = all.take(8_192)
+        val next = all.drop(8_192)
+        fun scan(paths: List<java.nio.file.Path>): Int {
+            assertEquals(0, CueDiscovery.findAll(paths, cache) { true }.size)
+            return cache.plainFlacHits
+        }
+        assertEquals(0, scan(old))
+        assertEquals(8_192, scan(old.asReversed()))
+        assertEquals(0, cache.plainFlacOverflow)
+        assertEquals(0, scan(next))
+        assertEquals(256, scan(next.asReversed()))
+        assertEquals(256, scan(all))
+        assertEquals(256, cache.plainFlacOverflow)
+        assertEquals(8_192, scan(all.asReversed()))
+        assertEquals(256, cache.plainFlacOverflow)
+        assertEquals(256, scan(next))
+        assertEquals(0, cache.plainFlacOverflow)
+        assertEquals(0, scan(old))
+        // A repeated out-of-budget path counts once and is still checked for new tracks.
+        val extra = next.first()
+        val repeated = old + listOf(extra, extra)
+        assertEquals(8_192, scan(repeated))
+        assertEquals(1, cache.plainFlacOverflow)
+        assertEquals(false, cache.hasPlainFlac(extra))
+        Files.write(extra, flac(4 to comments("CUESHEET=bad")))
+        assertEquals(8_192, scan(repeated))
+        assertEquals(0, cache.plainFlacOverflow)
+        Files.write(extra, flac(5 to binaryCue()))
+        val found = CueDiscovery.findAll(repeated, cache) { true }
+        assertEquals(2, found.getValue(extra).sheet.tracks.size)
+        assertEquals(8_192, cache.plainFlacHits)
+        assertEquals(0, cache.plainFlacOverflow)
+        Files.write(extra, bytes)
+        assertEquals(128, scan(old.take(128) + next))
+        assertEquals(384, scan(next + old.take(128)))
+    }
+
+    @Test fun repeatingAnImageInTheQueueDoesNotMultiplyMetadataChecksOrReuseCounts() {
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        val dir = folder.newFolder("CD1").toPath()
+        val plain = Files.write(dir.resolve("plain.FLAC"), flac(4 to comments("TITLE=Example")))
+        val image = Files.write(dir.resolve("album.flac"), flac(5 to binaryCue()))
+        val repeated = List(2_000) { if (it % 2 == 0) plain else image }
+        val first = CueDiscovery.findAll(repeated, cache) { true }
+        assertEquals(0, cache.plainFlacHits)
+        assertEquals(2, first.getValue(image).sheet.tracks.size)
+        assertSame(first.getValue(image), CueDiscovery.findAll(repeated.asReversed(), cache) { true }.getValue(image))
+        assertEquals(1, cache.plainFlacHits)
+        val shared = Files.writeString(dir.parent.resolve("disc.cue"), textCue("CD1/plain.FLAC"))
+        val updated = CueDiscovery.findAll(repeated, cache) { true }
+        assertEquals(shared, updated.getValue(plain).path)
+        assertEquals(image, updated.getValue(image).path)
+        assertEquals(0, cache.plainFlacHits)
+        assertEquals(false, cache.hasPlainFlac(plain))
+        Files.delete(shared)
+        assertEquals(first, CueDiscovery.findAll(repeated, cache) { true })
+        assertEquals(0, cache.plainFlacHits)
+    }
+
+    @Test fun sidecarConflictEvictsPlainHintsAndDoesNotFallBackToEmbeddedTracks() {
+        val dir = folder.newFolder("Disc 1").toPath()
+        val audio = Files.write(dir.resolve("album.flac"), flac(4 to comments("TITLE=Ordinary")))
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        fun scan() = CueDiscovery.findAll(listOf(audio), cache) { true }[audio]
+        assertNull(scan())
+        assertEquals(true, cache.hasPlainFlac(audio))
+        Files.writeString(dir.resolve("one.cue"), textCue())
+        val other = Files.writeString(dir.resolve("two.cue"), textCue())
+        Files.writeString(dir.parent.resolve("parent.cue"), textCue("Disc 1/album.flac"))
+        Files.write(audio, flac(5 to binaryCue()))
+        assertNull(scan())
+        assertEquals(false, cache.hasPlainFlac(audio))
+        Files.delete(other)
+        assertEquals(dir.resolve("one.cue"), scan()!!.path)
+        Files.delete(dir.resolve("one.cue"))
+        assertEquals(dir.parent.resolve("parent.cue"), scan()!!.path)
+        Files.delete(dir.parent.resolve("parent.cue"))
+        assertEquals(audio, scan()!!.path)
+    }
+
+    @Test fun unchangedPlaybackPathsStillDetectMetadataReplacementAndReadDiagnostics() {
+        val dir = folder.newFolder("混合曲库").toPath()
+        val audio = Files.write(dir.resolve("album.FLAC"), flac(4 to comments("TITLE=Ordinary")))
+        val inputs = MutableList(128) { if (it % 2 == 0) audio else dir.resolve("track$it.wav") }
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        fun scan() = CueDiscovery.findAll(inputs, cache) { true }
+        assertTrue(scan().isEmpty())
+        assertTrue(scan().isEmpty())
+        assertEquals(1, cache.plainFlacHits)
+        Files.write(audio, flac(5 to binaryCue()))
+        assertEquals(2, scan().getValue(audio).sheet.tracks.size)
+        val sidecar = Files.writeString(dir.resolve("album.cue"), textCue("album.FLAC"))
+        assertEquals(sidecar, scan().getValue(audio).path)
+        Files.delete(sidecar)
+        assertEquals(audio, scan().getValue(audio).path)
+        Files.write(audio, flac(4 to comments("CUESHEET=bad")))
+        val issues = mutableMapOf<java.nio.file.Path, CueDiscoveryIssue>()
+        assertTrue(CueDiscovery.findAll(inputs, cache, issues) { true }.isEmpty())
+        assertEquals(CueDiscoveryIssue.UnreadableEmbeddedCue, issues[audio])
+        assertTrue(scan().isEmpty())
+    }
+
+    @Test fun reusedWindowKeepsTagAndBinaryReadsCorrectAcrossEveryHeaderSplit() {
+        val path = folder.root.toPath().resolve("album.flac")
+        val scanner = EmbeddedFlacCue.Scanner()
+        val cue = comments("CuEsHeEt=" + textCue())
+        val binary = binaryCue()
+        // Padding follows the 42-byte FLAC header. Move each length,
+        // tag prefix and first text byte through the end of the read window.
+        for (padding in 947..981) {
+            Files.write(path, flac(1 to ByteArray(padding), 4 to cue))
+            assertEquals("text padding=$padding", "序曲", scanner.find(path)!!.sheet.tracks.first().title)
+            Files.write(path, flac(1 to ByteArray(padding), 4 to comments("CUESHEET=bad"), 5 to binary))
+            assertEquals("binary padding=$padding", 2, scanner.find(path)!!.sheet.tracks.size)
+            Files.write(path, flac(4 to comments("ARTIST=Example")))
+            assertNull(scanner.find(path))
+            assertTrue(scanner.confirmedPlain)
+        }
+    }
+
+    @Test fun shortReadsNeverBorrowTrailingBytesFromAPrecedingScan() {
+        val path = folder.root.toPath().resolve("album.flac")
+        val scanner = EmbeddedFlacCue.Scanner()
+        val valid = flac(4 to comments("CUESHEET=" + textCue()))
+        for (size in listOf(1, 3, 6, 8, 26, 41, 42, 45, 50, 55, 61, valid.size - 1)) {
+            Files.write(path, valid)
+            assertEquals(2, scanner.find(path)!!.sheet.tracks.size)
+            Files.write(path, valid.copyOf(size))
+            assertNull(scanner.find(path))
+            assertEquals(false, scanner.confirmedPlain)
+        }
+    }
+
+    @Test fun crossLimitFlacFolderLosesNoTracksWhenOnlyTheTailChanges() {
+        val dir = folder.root.toPath()
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        val a = Files.write(dir.resolve("a.FLAC"), flac(4 to comments("TITLE=Plain")))
+        val b = Files.write(dir.resolve("b.FLAC"), flac(5 to binaryCue()))
+        val c = Files.write(dir.resolve("c.FLAC"), flac(5 to binaryCue()))
+        val head = List(8192) { a }
+        fun scan(vararg tail: java.nio.file.Path) = CueDiscovery.findAll(head + tail, cache) { true }
+        assertTrue(scan().isEmpty())
+        assertEquals(setOf(b), scan(b, b).keys)
+        assertEquals(setOf(c), scan(c).keys)
+        assertEquals(1, cache.plainFlacHits)
+        val local = Files.writeString(dir.resolve("a.cue"), textCue("a.FLAC"))
+        val changed = scan(c)
+        assertEquals(setOf(a, c), changed.keys)
+        assertEquals(local, changed.getValue(a).path)
+        assertEquals(0, cache.plainFlacHits)
+        Files.delete(local)
+        assertTrue(scan().isEmpty())
+        assertEquals(0, cache.plainFlacHits)
+    }
+
+    @Test fun unfinishedBatchNeverHidesDuplicatesOrEvictsThePreviousQueue() {
+        val dir = folder.root.toPath()
+        val cache = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
+        val a = Files.write(dir.resolve("a.flac"), flac(4 to comments("TITLE=One")))
+        val b = Files.write(dir.resolve("b.flac"), flac(4 to comments("TITLE=Two")))
+        val c = Files.write(dir.resolve("c.flac"), flac(5 to binaryCue()))
+        val d = Files.write(dir.resolve("d.flac"), flac(5 to binaryCue()))
+        assertTrue(CueDiscovery.findAll(listOf(a, b), cache) { true }.isEmpty())
+        val interrupted = CueDiscovery.ParsedCueCache.EmbeddedBatch(cache, 2)
+        interrupted.add(a)
+        interrupted.add(c)
+        // Simulate cancellation before the sidecar pass completes.
+        assertTrue(cache.hasPlainFlac(a) && cache.hasPlainFlac(b))
+        val next = CueDiscovery.ParsedCueCache.EmbeddedBatch(cache, 6)
+        listOf(c, a, c, a, d, d).forEach(next::add)
+        assertEquals(listOf(c, a, d), next.finish(false).toList())
+        assertTrue(cache.hasPlainFlac(a))
+        assertEquals(false, cache.hasPlainFlac(b))
+        val result = CueDiscovery.findAll(listOf(d, a, b, c, a, d), cache) { true }
+        assertEquals(listOf(d, c), result.keys.toList())
+        assertEquals(1, cache.plainFlacHits)
+        assertEquals(0, cache.plainFlacOverflow)
     }
 
     private fun textCue(file: String = "album.flac") = """

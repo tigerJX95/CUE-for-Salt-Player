@@ -28,7 +28,7 @@ internal class NativeCueShuffle(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val revision = MutableStateFlow(0L)
     private var appliedRevision = 0L
-    private val parsed = CueDiscovery.ParsedCueCache()
+    private val parsed = CueDiscovery.ParsedCueCache(reusePlainFlac = true)
     private val boundary = CueShuffleBoundary()
     private val orderedBoundary = CueShuffleBoundary()
     private val hooks = mutableListOf<AutoCloseable>()
@@ -234,10 +234,16 @@ internal class NativeCueShuffle(
     private fun buildPool(snapshot: HostCueQueue.Snapshot, forceRefresh: Boolean): NativeQueuePool {
         check(active())
         val start = System.nanoTime()
-        val paths = snapshot.sources.mapNotNull { it.audio }.distinct()
+        // Discovery deduplicates sidecar matches and embedded candidates. Keep
+        // repeated queue positions intact and avoid a second full path index.
+        val paths = ArrayList<Path>(snapshot.sources.size)
+        snapshot.sources.forEachIndexed { index, source ->
+            if (index % 256 == 0 && (!active() || Thread.currentThread().isInterrupted)) throw InterruptedException()
+            source.audio?.let(paths::add)
+        }
         if (forceRefresh) parsed.invalidateFolders(paths.mapNotNullTo(mutableSetOf()) { it.parent })
         val cues = CueDiscovery.findAll(paths, parsed, active = active)
-        return prepareNativeQueue(snapshot, cues, start, active) {
+        return prepareNativeQueue(snapshot, cues, start, active, parsed.plainFlacHits, parsed.plainFlacOverflow) {
             WorkshopApi.library.getAllTracks().toCompletableFuture().get(15, TimeUnit.SECONDS)
         }
     }
